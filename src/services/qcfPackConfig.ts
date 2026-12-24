@@ -8,6 +8,7 @@ export const QCF_ARCHITECTURE = 'remote-first';
 export const QCF_TOTAL_PAGES = 604;
 export const QCF_EXPECTED_PACK_BYTES = 97_806_642;
 export const QCF_MIN_PACK_BYTES = 90_000_000;
+export const QCF_RANGE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB chunks stay safely below Cloud Run 32 MiB & serverless limits
 export const QCF_MIN_SAMPLE_FONT_BYTES = 30_000;
 export const QCF_MIN_FONT_BYTES = 4_000;
 
@@ -210,4 +211,38 @@ export function formatCategoryLabelAr(category: QcfErrorCategory | undefined): s
     default:
       return 'تعذر التجهيز';
   }
+}
+
+export interface ParsedContentRange {
+  start: number;
+  end: number;
+  total: number;
+}
+
+const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
+
+export function parseContentRangeHeader(header: string | null): ParsedContentRange | null {
+  if (!header) return null;
+  const match = CONTENT_RANGE_RE.exec(header.trim());
+  if (!match) return null;
+  const start = Number.parseInt(match[1], 10);
+  const end = Number.parseInt(match[2], 10);
+  const total = Number.parseInt(match[3], 10);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) ||
+    start < 0 ||
+    end < start ||
+    total <= end
+  ) {
+    return null;
+  }
+  return { start, end, total };
+}
+
+export function buildRangedProxyUrl(url: string, start: number, end: number): string {
+  if (!url.startsWith('/')) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}start=${start}&end=${end}`;
 }

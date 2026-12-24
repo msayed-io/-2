@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { MushafLayoutService, type MushafPageLayout } from '../services/MushafLayoutService';
 import {
   QcfFontStorage,
   type QcfErrorCategory,
@@ -14,6 +15,9 @@ export interface UseQcfFontResult {
   isLoaded: boolean;
   isLoading: boolean;
   error: string | null;
+  pageLayout: MushafPageLayout | null;
+  layoutLoading: boolean;
+  layoutError: string | null;
 }
 
 export function useQcfFont(pageNumber: number, packReady: boolean): UseQcfFontResult {
@@ -37,8 +41,25 @@ export function useQcfFont(pageNumber: number, packReady: boolean): UseQcfFontRe
     };
   });
 
+  const [layoutState, setLayoutState] = useState<{
+    page: number | null;
+    layout: MushafPageLayout | null;
+    isLoading: boolean;
+    error: string | null;
+  }>(() => {
+    const cached = MushafLayoutService.getCachedPage(validPage);
+    return {
+      page: cached ? validPage : null,
+      layout: cached,
+      isLoading: !cached,
+      error: null,
+    };
+  });
+
   useEffect(() => {
-    // Explicitly clear previous page font family immediately when page changes
+    let cancelled = false;
+
+    // 1) Load per-page WOFF2 FontFace (pXXX.woff2 -> QCF_PXXX)
     if (QcfFontStorage.isPageFontLoaded(validPage)) {
       const family = QcfFontStorage.fontId(validPage);
       setState({
@@ -50,48 +71,90 @@ export function useQcfFont(pageNumber: number, packReady: boolean): UseQcfFontRe
       if (packReady) {
         void QcfFontStorage.prefetchAdjacentPages(validPage, 2);
       }
-      return;
-    }
+    } else {
+      setState({
+        loadedPage: null,
+        fontFamily: null,
+        isLoading: true,
+        error: null,
+      });
 
-    let cancelled = false;
-    setState({
-      loadedPage: null,
-      fontFamily: null,
-      isLoading: true,
-      error: null,
-    });
-
-    QcfFontStorage.loadFont(validPage)
-      .then((face) => {
-        if (cancelled) return;
-        if (face.status !== 'loaded') {
+      QcfFontStorage.loadFont(validPage)
+        .then((face) => {
+          if (cancelled) return;
+          if (face.status !== 'loaded') {
+            setState({
+              loadedPage: null,
+              fontFamily: null,
+              isLoading: false,
+              error: `لم يكتمل تحميل خط الصفحة ${validPage}.`,
+            });
+            return;
+          }
+          setState({
+            loadedPage: validPage,
+            fontFamily: QcfFontStorage.fontId(validPage),
+            isLoading: false,
+            error: null,
+          });
+          if (packReady) {
+            void QcfFontStorage.prefetchAdjacentPages(validPage, 2);
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return;
           setState({
             loadedPage: null,
             fontFamily: null,
             isLoading: false,
-            error: `لم يكتمل تحميل خط الصفحة ${validPage}.`,
+            error: err instanceof Error ? err.message : String(err),
           });
-          return;
-        }
-        setState({
-          loadedPage: validPage,
-          fontFamily: QcfFontStorage.fontId(validPage),
-          isLoading: false,
-          error: null,
         });
-        if (packReady) {
-          void QcfFontStorage.prefetchAdjacentPages(validPage, 2);
-        }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setState({
-          loadedPage: null,
-          fontFamily: null,
-          isLoading: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
+    }
+
+    // 2) Load per-page QCF V2 PUA glyph layout (cached in IndexedDB)
+    const cachedLayout = MushafLayoutService.getCachedPage(validPage);
+    if (cachedLayout) {
+      setLayoutState({
+        page: validPage,
+        layout: cachedLayout,
+        isLoading: false,
+        error: null,
       });
+      if (packReady) {
+        void MushafLayoutService.prefetchPages(validPage, 2);
+      }
+    } else {
+      setLayoutState({
+        page: null,
+        layout: null,
+        isLoading: true,
+        error: null,
+      });
+
+      MushafLayoutService.getPage(validPage)
+        .then((layout) => {
+          if (cancelled) return;
+          setLayoutState({
+            page: validPage,
+            layout,
+            isLoading: false,
+            error: null,
+          });
+          if (packReady) {
+            void MushafLayoutService.prefetchPages(validPage, 2);
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setLayoutState({
+            page: null,
+            layout: null,
+            isLoading: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    }
 
     return () => {
       cancelled = true;
@@ -99,12 +162,17 @@ export function useQcfFont(pageNumber: number, packReady: boolean): UseQcfFontRe
   }, [validPage, packReady]);
 
   const isCurrentPageLoaded = state.loadedPage === validPage && state.fontFamily !== null;
+  const currentLayout = layoutState.page === validPage ? layoutState.layout : null;
+
   return {
     pageNumber: validPage,
     fontFamily: isCurrentPageLoaded ? state.fontFamily : null,
     isLoaded: isCurrentPageLoaded,
     isLoading: !isCurrentPageLoaded && state.isLoading,
     error: state.error,
+    pageLayout: currentLayout,
+    layoutLoading: currentLayout === null && layoutState.isLoading,
+    layoutError: layoutState.error,
   };
 }
 
@@ -228,6 +296,7 @@ export function useQcfPackManager(): QcfPackManagerState {
 
   const deleteAllFonts = useCallback(async () => {
     abortRef.current?.abort();
+    MushafLayoutService.clearMemoryCache();
     await QcfFontStorage.clearAllFonts();
     setProgress({ percent: 0, stage: 'تم حذف جميع خطوط المصحف من التخزين المحلي' });
     await refreshStatus();

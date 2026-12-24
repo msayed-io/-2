@@ -15,9 +15,10 @@ import {
 } from './qcfPackConfig';
 
 export const QCF_IDB_NAME = 'murattal_qcf_fonts_db';
-export const QCF_IDB_VERSION = 1;
+export const QCF_IDB_VERSION = 2;
 export const QCF_FONTS_STORE = 'fonts';
 export const QCF_META_STORE = 'meta';
+export const QCF_PAGES_STORE = 'mushaf_pages';
 const PACK_META_KEY = 'pack_metadata';
 
 export interface StoredFontRecord {
@@ -25,6 +26,12 @@ export interface StoredFontRecord {
   page: number;
   byteLength: number;
   buffer: ArrayBuffer;
+}
+
+export interface StoredMushafPageRecord {
+  page: number;
+  data: unknown;
+  cachedAt: string;
 }
 
 export interface StoredPackIntegrityResult {
@@ -51,6 +58,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(QCF_META_STORE)) {
         db.createObjectStore(QCF_META_STORE);
+      }
+      if (!db.objectStoreNames.contains(QCF_PAGES_STORE)) {
+        db.createObjectStore(QCF_PAGES_STORE, { keyPath: 'page' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -153,13 +163,68 @@ export async function getFontRecord(pageNumber: number): Promise<StoredFontRecor
   }
 }
 
-export async function clearAllFontStorage(): Promise<void> {
+export async function getMushafPageRecord<T>(pageNumber: number): Promise<T | null> {
+  const validPage = validatePageNumber(pageNumber);
+  const db = await openDb();
+  try {
+    return await new Promise<T | null>((resolve, reject) => {
+      if (!db.objectStoreNames.contains(QCF_PAGES_STORE)) {
+        resolve(null);
+        return;
+      }
+      const tx = db.transaction(QCF_PAGES_STORE, 'readonly');
+      const store = tx.objectStore(QCF_PAGES_STORE);
+      const req = store.get(validPage);
+      req.onsuccess = () => {
+        const rec = req.result as StoredMushafPageRecord | undefined;
+        resolve(rec ? (rec.data as T) : null);
+      };
+      req.onerror = () => reject(mapIdbError(req.error, `تعذر قراءة تخطيط الصفحة ${validPage}`));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function putMushafPageRecord<T>(pageNumber: number, data: T): Promise<void> {
+  const validPage = validatePageNumber(pageNumber);
   const db = await openDb();
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([QCF_FONTS_STORE, QCF_META_STORE], 'readwrite');
+      if (!db.objectStoreNames.contains(QCF_PAGES_STORE)) {
+        resolve();
+        return;
+      }
+      const tx = db.transaction(QCF_PAGES_STORE, 'readwrite');
+      const store = tx.objectStore(QCF_PAGES_STORE);
+      const rec: StoredMushafPageRecord = {
+        page: validPage,
+        data,
+        cachedAt: new Date().toISOString(),
+      };
+      store.put(rec);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(mapIdbError(tx.error, `تعذر حفظ تخطيط الصفحة ${validPage}`));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function clearAllFontStorage(): Promise<void> {
+  const db = await openDb();
+  try {
+    const stores = [QCF_FONTS_STORE, QCF_META_STORE];
+    if (db.objectStoreNames.contains(QCF_PAGES_STORE)) {
+      stores.push(QCF_PAGES_STORE);
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(stores, 'readwrite');
       tx.objectStore(QCF_FONTS_STORE).clear();
       tx.objectStore(QCF_META_STORE).clear();
+      if (db.objectStoreNames.contains(QCF_PAGES_STORE)) {
+        tx.objectStore(QCF_PAGES_STORE).clear();
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(mapIdbError(tx.error, 'تعذر مسح تخزين خطوط المصحف'));
     });

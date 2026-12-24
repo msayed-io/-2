@@ -4,22 +4,32 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Unzip, UnzipInflate, UnzipPassThrough, zipSync } from 'fflate';
 import {
+  buildRangedProxyUrl,
   extractQcfPageNumber,
   fontFileName,
   fontId,
   hasWoff2MagicHeader,
   hasZipMagicHeader,
   isPackMetadataCompatible,
+  parseContentRangeHeader,
   QCF_ARCHITECTURE,
   QCF_EXPECTED_PACK_BYTES,
   QCF_FONT_PACK_TAG,
   QCF_FONT_PACK_URL,
   QCF_FONT_PACK_VERSION,
+  QCF_RANGE_CHUNK_BYTES,
   QCF_TOTAL_PAGES,
   validatePageNumber,
   verifyExtractedFontMap,
   type QcfFontPackMetadata,
 } from './qcfPackConfig';
+import {
+  isValidMushafPageLayout,
+  normalizeQuranComPage,
+  parseWordLocation,
+  splitQcfWordGlyphs,
+  stripArabicTrailingAyahNumber,
+} from './MushafLayoutService';
 
 function makeFakeWoff2(size: number): Uint8Array {
   const buf = new Uint8Array(size);
@@ -220,4 +230,60 @@ test('chapters.json page ranges cover Mushaf pages 1..604 including 1, 91, 300, 
     const found = chapters.find((c) => targetPage >= c.pages[0] && targetPage <= c.pages[1]);
     assert.ok(found, `Page ${targetPage} must map to an existing Surah in chapters.json`);
   }
+});
+
+test('range chunk helpers parse Content-Range, format proxy query URLs, and stay under proxy payload caps', () => {
+  assert.ok(QCF_RANGE_CHUNK_BYTES > 0 && QCF_RANGE_CHUNK_BYTES <= 4 * 1024 * 1024);
+
+  assert.deepEqual(parseContentRangeHeader('bytes 0-2097151/97806642'), {
+    start: 0,
+    end: 2097151,
+    total: 97806642,
+  });
+  assert.equal(parseContentRangeHeader(null), null);
+  assert.equal(parseContentRangeHeader('bytes 500-100/97806642'), null);
+  assert.equal(parseContentRangeHeader('bytes 0-97806642/97806642'), null);
+  assert.equal(parseContentRangeHeader('invalid'), null);
+
+  assert.equal(
+    buildRangedProxyUrl('/api/qcf-fonts.zip', 0, 2097151),
+    '/api/qcf-fonts.zip?start=0&end=2097151',
+  );
+  assert.equal(
+    buildRangedProxyUrl('https://github.com/msayed-io/sakina/releases/download/v1.0.0-mushaf-fonts/qcf-fonts.zip', 0, 2097151),
+    'https://github.com/msayed-io/sakina/releases/download/v1.0.0-mushaf-fonts/qcf-fonts.zip',
+  );
+});
+
+test('QCF V2 glyph helpers parse word locations, split ayah-end medallions, and normalize Quran.com fallback', () => {
+  assert.deepEqual(parseWordLocation('1:1:4'), { surah: 1, ayah: 1, wordIndex: 3 });
+  assert.deepEqual(parseWordLocation('2:2:1'), { surah: 2, ayah: 2, wordIndex: 0 });
+  assert.equal(parseWordLocation('bad'), null);
+  assert.equal(parseWordLocation('1:1:0'), null);
+
+  assert.deepEqual(splitQcfWordGlyphs('\uFC44 \uFC45'), {
+    wordGlyphs: '\uFC44',
+    ayahEndGlyph: '\uFC45',
+  });
+  assert.deepEqual(splitQcfWordGlyphs('\uFC46\uFC47'), {
+    wordGlyphs: '\uFC46\uFC47',
+    ayahEndGlyph: null,
+  });
+  assert.equal(stripArabicTrailingAyahNumber('ٱلرَّحِيمِ ١'), 'ٱلرَّحِيمِ');
+
+  const normalized = normalizeQuranComPage(1, {
+    verses: [
+      {
+        verse_key: '1:1',
+        words: [
+          { char_type_name: 'word', text_uthmani: 'بِسْمِ', code_v2: '\uFC41', line_number: 2 },
+          { char_type_name: 'word', text_uthmani: 'ٱللَّهِ', code_v2: '\uFC42', line_number: 2 },
+          { char_type_name: 'end', text_uthmani: '١', code_v2: '\uFC43', line_number: 2 },
+        ],
+      },
+    ],
+  });
+  assert.ok(isValidMushafPageLayout(normalized));
+  assert.equal(normalized?.lines.length, 1);
+  assert.equal(normalized?.lines[0].words?.[1].qpcV2, '\uFC42 \uFC43');
 });

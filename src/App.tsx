@@ -39,7 +39,8 @@ import {
 import type { SitePreset } from './engine/types';
 import { useQcfFont, useQcfPackManager } from './hooks/useQcfFont';
 import { useTajweedSession } from './hooks/useTajweedSession';
-import { QCF_TOTAL_PAGES } from './services/QcfFontStorage';
+import { MushafLayoutService } from './services/MushafLayoutService';
+import { QCF_TOTAL_PAGES } from './services/qcfPackConfig';
 
 type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'fonts';
 
@@ -187,6 +188,13 @@ export default function App() {
       return explicitPage;
     }
     if (startPage >= endPage) return startPage;
+    const cachedExact = MushafLayoutService.findCachedPageForAyah(
+      currentChapter.id,
+      activeDisplayAyah,
+    );
+    if (cachedExact !== null && cachedExact >= startPage && cachedExact <= endPage) {
+      return cachedExact;
+    }
     const totalAyahs = Math.max(1, currentChapter.versesCount);
     const pageSpan = endPage - startPage + 1;
     const offset = Math.min(
@@ -197,6 +205,32 @@ export default function App() {
   }, [activeDisplayAyah, currentChapter, explicitPage]);
 
   const qcfFont = useQcfFont(currentMushafPage, qcfPack.uiState === 'ready');
+
+  // Auto-turn Mushaf page when live recitation moves beyond the active page's ayah range
+  useEffect(() => {
+    if (!sdk.listening || !qcfFont.pageLayout || !currentChapter) return;
+    if (MushafLayoutService.hasAyahOnPage(qcfFont.pageLayout, currentChapter.id, activeDisplayAyah)) {
+      return;
+    }
+    const cached = MushafLayoutService.findCachedPageForAyah(currentChapter.id, activeDisplayAyah);
+    if (cached !== null) {
+      setExplicitPage(cached);
+      return;
+    }
+    const [startPage, endPage] = currentChapter.pages;
+    if (currentMushafPage < endPage && activeDisplayAyah > selectedAyah) {
+      setExplicitPage(currentMushafPage + 1);
+    } else if (currentMushafPage > startPage && activeDisplayAyah < selectedAyah) {
+      setExplicitPage(currentMushafPage - 1);
+    }
+  }, [
+    activeDisplayAyah,
+    currentChapter,
+    currentMushafPage,
+    qcfFont.pageLayout,
+    sdk.listening,
+    selectedAyah,
+  ]);
 
   const orbState: VoiceOrbState = sdk.listening
     ? 'listen'
@@ -261,20 +295,42 @@ export default function App() {
     sdk.clearFeedback();
     resetHifdhSession();
     setHiddenAnchorAyahs(new Set());
-    const [startPage, endPage] = match.pages;
+
+    const cachedLayout = MushafLayoutService.getCachedPage(clamped);
+    const exactStart = cachedLayout
+      ? MushafLayoutService.getFirstAyahOnPage(cachedLayout, match.id)
+      : null;
+
+    const targetSurah = exactStart?.surah ?? match.id;
+    const targetChapter = chapters.find((c) => c.id === targetSurah) ?? match;
+    const [startPage, endPage] = targetChapter.pages;
     const pageSpan = Math.max(1, endPage - startPage + 1);
-    const approxAyah = Math.max(
-      1,
-      Math.min(
-        match.versesCount,
-        1 + Math.floor(((clamped - startPage) / pageSpan) * match.versesCount),
-      ),
-    );
-    setSelectedSurah(match.id);
+    const approxAyah =
+      exactStart?.ayah ??
+      (clamped === startPage
+        ? 1
+        : Math.max(
+            1,
+            Math.min(
+              targetChapter.versesCount,
+              1 + Math.floor(((clamped - startPage) / pageSpan) * targetChapter.versesCount),
+            ),
+          ));
+
+    setSelectedSurah(targetSurah);
     setSelectedAyah(approxAyah);
     setExplicitPage(clamped);
     sdk.setManualCursor(approxAyah, 0);
     setActiveSheet('none');
+  };
+
+  const handleSelectSurahAyah = (surah: number, ayah: number, wordIndex: number) => {
+    sdk.clearFeedback();
+    resetHifdhSession();
+    setHiddenAnchorAyahs(new Set());
+    setSelectedSurah(surah);
+    setSelectedAyah(ayah);
+    sdk.setManualCursor(ayah, wordIndex);
   };
 
   const handleSelectAyah = (ayah: number) => {
@@ -409,6 +465,8 @@ export default function App() {
           qcfFontLoaded={qcfFont.isLoaded}
           qcfFontLoading={qcfFont.isLoading}
           qcfFontError={qcfFont.error}
+          qcfPageLayout={qcfFont.pageLayout}
+          qcfLayoutLoading={qcfFont.layoutLoading}
           verses={verses}
           versesLoading={versesLoading}
           selectedAyah={selectedAyah}
@@ -422,6 +480,8 @@ export default function App() {
           hiddenAnchorAyahs={hiddenAnchorAyahs}
           pausePromptWordKey={pausePromptWordKey}
           onSelectAyah={handleSelectAyah}
+          onSelectPage={handleSelectPage}
+          onSelectSurahAyah={handleSelectSurahAyah}
           onSelectManualWord={(ayah, wordIndex) => sdk.setManualCursor(ayah, wordIndex)}
           onPeekWord={handlePeekWord}
           onToggleAnchorHidden={handleToggleAnchorHidden}

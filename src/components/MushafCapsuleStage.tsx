@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   RotateCcw,
   SkipForward,
   X,
@@ -13,6 +15,13 @@ import { toArabicIndic } from '../engine/labelsAr';
 import { tokenizeUthmaniAyah, type LiveWordMatchStatus } from '../engine/liveAligner';
 import type { WordFeedbackItem } from '../engine/wordFeedback';
 import type { LiveTrackingSnapshot } from '../hooks/useTajweedSession';
+import {
+  parseWordLocation,
+  splitQcfWordGlyphs,
+  stripArabicTrailingAyahNumber,
+  type MushafPageLayout,
+} from '../services/MushafLayoutService';
+import { QCF_TOTAL_PAGES } from '../services/qcfPackConfig';
 
 interface CapsuleRect {
   x: number;
@@ -28,6 +37,8 @@ interface MushafCapsuleStageProps {
   qcfFontLoaded: boolean;
   qcfFontLoading: boolean;
   qcfFontError: string | null;
+  qcfPageLayout: MushafPageLayout | null;
+  qcfLayoutLoading: boolean;
   verses: AyahVerse[];
   versesLoading: boolean;
   selectedAyah: number;
@@ -41,6 +52,8 @@ interface MushafCapsuleStageProps {
   hiddenAnchorAyahs: ReadonlySet<number>;
   pausePromptWordKey: string | null;
   onSelectAyah: (ayah: number) => void;
+  onSelectPage: (page: number) => void;
+  onSelectSurahAyah: (surah: number, ayah: number, wordIndex: number) => void;
   onSelectManualWord: (ayah: number, wordIndex: number) => void;
   onPeekWord: (wordKey: string) => void;
   onToggleAnchorHidden: (ayah: number) => void;
@@ -105,6 +118,8 @@ export function MushafCapsuleStage({
   qcfFontLoaded,
   qcfFontLoading,
   qcfFontError,
+  qcfPageLayout,
+  qcfLayoutLoading,
   verses,
   versesLoading,
   selectedAyah,
@@ -118,6 +133,8 @@ export function MushafCapsuleStage({
   hiddenAnchorAyahs,
   pausePromptWordKey,
   onSelectAyah,
+  onSelectPage,
+  onSelectSurahAyah,
   onSelectManualWord,
   onPeekWord,
   onToggleAnchorHidden,
@@ -210,9 +227,11 @@ export function MushafCapsuleStage({
     };
   }, [activeWordKey, listening]);
 
+  const renderQcfMode = Boolean(qcfFontLoaded && qcfFontFamily && qcfPageLayout);
+
   useLayoutEffect(() => {
     updateCapsulePosition();
-  }, [updateCapsulePosition, tokenizedVerses, hifdhMode, qcfFontLoaded, qcfFontFamily]);
+  }, [updateCapsulePosition, tokenizedVerses, hifdhMode, qcfFontLoaded, qcfFontFamily, qcfPageLayout]);
 
   useEffect(() => {
     const sheet = sheetRef.current;
@@ -290,8 +309,8 @@ export function MushafCapsuleStage({
       )}
 
       <div className="relative z-10 mx-auto max-w-[44rem]">
-        {/* Authentic Minimal Calligraphic Surah Banner (matches video) */}
-        {chapter && (
+        {/* Fallback Surah Header & Bismillah when not rendering authentic QCF page lines */}
+        {!renderQcfMode && chapter && (
           <div className="mb-5 text-center">
             <div className="inline-flex items-center justify-center gap-4 border-y border-black/10 px-8 py-2 dark:border-white/12">
               <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
@@ -303,19 +322,18 @@ export function MushafCapsuleStage({
           </div>
         )}
 
-        {/* Bismillah centered beneath banner */}
-        {chapter?.bismillahPre && (
+        {!renderQcfMode && chapter?.bismillahPre && (
           <div className="font-uthmani mb-7 text-center text-[1.75rem] text-[#141413]/90 sm:text-[2.1rem] dark:text-[#F5F2EA]/92">
             {BISMILLAH_UTHMANI}
           </div>
         )}
 
-        {versesLoading || qcfFontLoading ? (
+        {versesLoading || qcfFontLoading || (qcfFontLoaded && !qcfPageLayout && qcfLayoutLoading) ? (
           <div
             data-testid="mushaf-page-loader"
             className="py-24 text-center text-sm text-[#6B655B] dark:text-white/55"
           >
-            {qcfFontLoading
+            {qcfFontLoading || qcfLayoutLoading
               ? `جارٍ تهيئة خط الصفحة ${toArabicIndic(mushafPage)}...`
               : 'جارٍ فتح صفحة المصحف...'}
           </div>
@@ -333,19 +351,210 @@ export function MushafCapsuleStage({
                 </button>
               </div>
             )}
-            <div
-              dir="rtl"
-              data-testid="mushaf-verses-stage"
-              data-mushaf-page={mushafPage}
-              data-qcf-font={qcfFontLoaded && qcfFontFamily ? qcfFontFamily : 'fallback'}
-              data-qcf-ready={qcfFontLoaded ? 'true' : 'false'}
-              style={
-                qcfFontLoaded && qcfFontFamily
-                  ? { fontFamily: `"${qcfFontFamily}", var(--font-uthmani)` }
-                  : undefined
-              }
-              className="font-uthmani text-center text-[1.68rem] leading-[2.45] text-[#141413] sm:text-[2.45rem] sm:leading-[2.85] dark:text-[#F5F2EA]"
-            >
+
+            {renderQcfMode && qcfPageLayout ? (
+              <div
+                dir="rtl"
+                data-testid="mushaf-verses-stage"
+                data-mushaf-page={mushafPage}
+                data-qcf-font={qcfFontFamily ?? 'fallback'}
+                data-qcf-ready="true"
+                data-qcf-render-mode="qpcV2"
+                className="space-y-1.5 text-center text-[#141413] dark:text-[#F5F2EA]"
+              >
+                {qcfPageLayout.lines.map((line) => {
+                  if (line.type === 'surah-header') {
+                    const headerLabel = (line.text || '').trim();
+                    return (
+                      <div key={`line-${line.line}`} className="my-4 text-center">
+                        <div className="inline-flex items-center justify-center gap-4 border-y border-black/10 px-8 py-2 dark:border-white/12">
+                          <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
+                          <h2 className="font-uthmani text-2xl text-[#141413] sm:text-3xl dark:text-[#F5F2EA]">
+                            {headerLabel}
+                          </h2>
+                          <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  if (line.type === 'basmala') {
+                    return (
+                      <div
+                        key={`line-${line.line}`}
+                        className="font-uthmani mb-4 mt-1 text-center text-[1.65rem] text-[#141413]/90 sm:text-[2rem] dark:text-[#F5F2EA]/92"
+                      >
+                        {BISMILLAH_UTHMANI}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={`line-${line.line}`}
+                      style={{
+                        fontFamily: `"${qcfFontFamily}", var(--font-uthmani)`,
+                        fontFeatureSettings: '"kern" 1, "liga" 1, "calt" 1',
+                        letterSpacing: 0,
+                      }}
+                      className="flex flex-wrap items-baseline justify-center gap-x-0.5 text-[1.62rem] leading-[2.08] sm:gap-x-1 sm:text-[2.28rem] sm:leading-[2.15]"
+                    >
+                      {(line.words ?? []).map((w, wIdx) => {
+                        const loc = parseWordLocation(w.location);
+                        const isActiveSurah = !chapter || (loc !== null && loc.surah === chapter.id);
+                        const wKey = loc && isActiveSurah ? `${loc.ayah}:${loc.wordIndex}` : null;
+                        const { wordGlyphs, ayahEndGlyph } = splitQcfWordGlyphs(w.qpcV2);
+                        const cleanArabic = stripArabicTrailingAyahNumber(w.word);
+
+                        const fb = wKey ? wordFeedbackByKey[wKey] : undefined;
+                        const liveStatus: LiveWordMatchStatus | undefined = wKey
+                          ? liveCommitted[wKey]
+                          : undefined;
+                        const effectiveStatus: LiveWordMatchStatus | undefined = fb
+                          ? fb.status
+                          : liveStatus === 'matched'
+                            ? 'matched'
+                            : undefined;
+
+                        const isFirstWordAnchor = loc?.wordIndex === 0;
+                        const isHinted = wKey ? hintedKeys.has(wKey) : false;
+                        const isRevealedByRecite = wKey
+                          ? revealedKeys.has(wKey) ||
+                            Boolean(liveStatus) ||
+                            Boolean(fb) ||
+                            (listening && skippedSet.has(wKey))
+                          : false;
+                        const isMasked =
+                          Boolean(wKey) &&
+                          isActiveSurah &&
+                          hifdhMode &&
+                          !isRevealedByRecite &&
+                          !isHinted &&
+                          (!isFirstWordAnchor || (loc !== null && hiddenAnchorAyahs.has(loc.ayah)));
+                        const isPausePrompt =
+                          Boolean(wKey) && hifdhMode && isMasked && pausePromptWordKey === wKey;
+
+                        let toneClass = 'hover:bg-black/5 dark:hover:bg-white/8';
+                        if (isMasked) {
+                          toneClass = isPausePrompt
+                            ? 'hifdh-mask-pill hifdh-pause-prompt'
+                            : 'hifdh-mask-pill';
+                        } else if (isHinted && (!fb || fb.status === 'matched')) {
+                          toneClass =
+                            'rounded-md text-[#1D4ED8] underline decoration-[#3B82F6]/60 decoration-2 underline-offset-[10px] dark:text-[#93C5FD] dark:decoration-[#60A5FA]/70';
+                        } else if (effectiveStatus === 'matched') {
+                          toneClass =
+                            'text-[#14533B] dark:text-[#86EFAC] hover:bg-[#10B981]/10';
+                        } else if (effectiveStatus === 'warning') {
+                          toneClass =
+                            'rounded-md bg-[#F59E0B]/16 text-[#92400E] underline decoration-[#D97706] decoration-wavy decoration-2 underline-offset-[10px] dark:bg-[#F59E0B]/20 dark:text-[#FCD34D] dark:decoration-[#FBBF24]';
+                        } else if (effectiveStatus === 'missed') {
+                          toneClass =
+                            'rounded-md bg-[#EF4444]/14 text-[#991B1B] underline decoration-[#DC2626] decoration-2 underline-offset-[10px] dark:bg-[#EF4444]/22 dark:text-[#FCA5A5] dark:decoration-[#F87171]';
+                        }
+
+                        return (
+                          <span key={`${w.location}-${wIdx}`} className="inline-flex items-baseline">
+                            <button
+                              type="button"
+                              ref={(el) => {
+                                if (!wKey) return;
+                                if (el) wordRefs.current.set(wKey, el);
+                                else wordRefs.current.delete(wKey);
+                              }}
+                              data-word-key={wKey ?? w.location}
+                              data-qcf-glyph="true"
+                              data-masked={isMasked ? 'true' : 'false'}
+                              data-hinted={isHinted ? 'true' : 'false'}
+                              data-status={effectiveStatus ?? 'none'}
+                              data-pause-prompt={isPausePrompt ? 'true' : 'false'}
+                              onPointerDown={() => {
+                                if (!hifdhMode || !isFirstWordAnchor || !loc || !isActiveSurah) return;
+                                longPressFiredRef.current = false;
+                                cancelLongPress();
+                                longPressTimerRef.current = window.setTimeout(() => {
+                                  longPressFiredRef.current = true;
+                                  onToggleAnchorHidden(loc.ayah);
+                                }, 500);
+                              }}
+                              onPointerUp={cancelLongPress}
+                              onPointerLeave={cancelLongPress}
+                              onPointerCancel={cancelLongPress}
+                              onClick={() => {
+                                if (longPressFiredRef.current) {
+                                  longPressFiredRef.current = false;
+                                  return;
+                                }
+                                if (!loc) return;
+                                if (!isActiveSurah) {
+                                  onSelectSurahAyah(loc.surah, loc.ayah, loc.wordIndex);
+                                  return;
+                                }
+                                if (wKey && isMasked) {
+                                  onPeekWord(wKey);
+                                  return;
+                                }
+                                if (wKey && fb) {
+                                  setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
+                                  return;
+                                }
+                                if (wKey && liveStatus && liveStatus !== 'matched') {
+                                  setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
+                                  return;
+                                }
+                                onSelectAyah(loc.ayah);
+                                onSelectManualWord(loc.ayah, loc.wordIndex);
+                              }}
+                              aria-label={
+                                isMasked && loc
+                                  ? `كلمة مخفية — اضغط لإظهار التلميح (آية ${loc.ayah})`
+                                  : isHinted
+                                    ? `${cleanArabic} — كُشفت عبر تلميح`
+                                    : effectiveStatus === 'matched'
+                                      ? `${cleanArabic} — متطابقة`
+                                      : effectiveStatus === 'warning'
+                                        ? `${cleanArabic} — تنبيه تجويد أو تشكيل`
+                                        : effectiveStatus === 'missed'
+                                          ? `${cleanArabic} — موضع للمراجعة أو التخطي`
+                                          : loc
+                                            ? `${cleanArabic} — الآية ${loc.ayah}`
+                                            : cleanArabic
+                              }
+                              className={`relative inline-block cursor-pointer rounded-md px-0.5 py-0.5 align-baseline font-inherit leading-[1.36] transition-colors focus-visible:outline-2 focus-visible:outline-[#63b3ff] ${toneClass}`}
+                            >
+                              <span
+                                className={`transition-opacity duration-150 ease-out ${
+                                  isMasked ? 'select-none opacity-0' : 'opacity-100'
+                                }`}
+                              >
+                                {wordGlyphs}
+                              </span>
+                            </button>
+                            {ayahEndGlyph && (
+                              <span
+                                aria-label={loc ? `نهاية الآية ${loc.ayah}` : 'نهاية الآية'}
+                                className="mx-0.5 inline-block select-none font-inherit text-[#8C5A2B] dark:text-[#D4B483]"
+                              >
+                                {ayahEndGlyph}
+                              </span>
+                            )}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                dir="rtl"
+                data-testid="mushaf-verses-stage"
+                data-mushaf-page={mushafPage}
+                data-qcf-font={qcfFontLoaded && qcfFontFamily ? qcfFontFamily : 'fallback'}
+                data-qcf-ready={qcfFontLoaded ? 'true' : 'false'}
+                data-qcf-render-mode="uthmani-fallback"
+                className="font-uthmani text-center text-[1.68rem] leading-[2.45] text-[#141413] sm:text-[2.45rem] sm:leading-[2.85] dark:text-[#F5F2EA]"
+              >
               {tokenizedVerses.map(({ verse, parsed }) => {
               const lastIdx = parsed.tokens.length - 1;
 
@@ -496,10 +705,38 @@ export function MushafCapsuleStage({
               );
             })}
             </div>
+            )}
+
+            {/* Mushaf Page Navigator */}
+            <div className="mt-8 flex items-center justify-center gap-3 text-xs text-[#6B655B] dark:text-white/60">
+              <button
+                type="button"
+                disabled={mushafPage <= 1 || listening}
+                onClick={() => onSelectPage(mushafPage - 1)}
+                data-testid="mushaf-prev-page-btn"
+                className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-black/[0.03] px-3.5 py-1.5 font-medium text-[#141413] transition-colors hover:bg-black/[0.07] disabled:opacity-40 dark:border-white/12 dark:bg-white/[0.05] dark:text-[#F5F2EA] dark:hover:bg-white/[0.1]"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+                <span>الصفحة السابقة</span>
+              </button>
+              <span className="tabular-nums font-semibold text-[#4A463E] dark:text-white/75">
+                صفحة {toArabicIndic(mushafPage)} من {toArabicIndic(QCF_TOTAL_PAGES)}
+              </span>
+              <button
+                type="button"
+                disabled={mushafPage >= QCF_TOTAL_PAGES || listening}
+                onClick={() => onSelectPage(mushafPage + 1)}
+                data-testid="mushaf-next-page-btn"
+                className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-black/[0.03] px-3.5 py-1.5 font-medium text-[#141413] transition-colors hover:bg-black/[0.07] disabled:opacity-40 dark:border-white/12 dark:bg-white/[0.05] dark:text-[#F5F2EA] dark:hover:bg-white/[0.1]"
+              >
+                <span>الصفحة التالية</span>
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </>
         )}
 
-        <p className="mt-10 text-center text-[11px] text-[#6B655B]/75 dark:text-white/35">
+        <p className="mt-5 text-center text-[11px] text-[#6B655B]/75 dark:text-white/35">
           الرسم العثماني: مجمع الملك فهد لطباعة المصحف الشريف (حفص عن عاصم · خطوط QCF V2)
         </p>
       </div>

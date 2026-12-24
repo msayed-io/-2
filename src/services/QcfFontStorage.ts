@@ -7,16 +7,20 @@ import {
   type StoredPackIntegrityResult,
 } from './qcfIndexedDb';
 import {
+  buildRangedProxyUrl,
   fontFileName,
   fontId,
   hasWoff2MagicHeader,
   hasZipMagicHeader,
+  parseContentRangeHeader,
+  QCF_EXPECTED_PACK_BYTES,
   QCF_FONT_PACK_PROXY_URL,
   QCF_FONT_PACK_TAG,
   QCF_FONT_PACK_URL,
   QCF_FONT_PACK_VERSION,
   QCF_MIN_PACK_BYTES,
   QCF_MIN_SAMPLE_FONT_BYTES,
+  QCF_RANGE_CHUNK_BYTES,
   QCF_SAMPLE_FONTFACE_PAGES,
   QCF_SAMPLE_SIZE_PAGES,
   QCF_TOTAL_PAGES,
@@ -113,6 +117,7 @@ class MushafFontServiceImpl {
   };
 
   private activeWorker: Worker | null = null;
+  private activeDownloadAbortController: AbortController | null = null;
   private activeDownloadPromise: Promise<void> | null = null;
 
   getPlatform = getPlatform;
@@ -278,7 +283,34 @@ class MushafFontServiceImpl {
       throw new QcfPackError('cancelled', 'تم إلغاء تنزيل خطوط المصحف.');
     }
 
-    await new Promise<void>((resolve, reject) => {
+    try {
+      await this.runWorkerDirectFetch(onProgress, signal);
+    } catch (err) {
+      const category = err instanceof QcfPackError ? err.category : 'network';
+      if (category === 'cancelled' || category === 'storage' || signal?.aborted) {
+        throw err;
+      }
+      // Fallback: some cross-origin iframe / partitioned cookie environments block
+      // fetch() inside a Dedicated Web Worker. Fetch 2 MiB Range chunks from the
+      // main document context and transfer buffers into the Unzip Worker.
+      await this.runMainThreadRangedFetchIntoWorker(onProgress, signal);
+    }
+
+    const verified = await verifyStoredPackIntegrity();
+    if (!verified.valid) {
+      await clearAllFontStorage().catch(() => {});
+      throw new QcfPackError(
+        verified.errorCategory ?? 'integrity',
+        verified.reason ?? 'فشل التحقق النهائي من سلامة الخطوط المخزنة.',
+      );
+    }
+  }
+
+  private runWorkerDirectFetch(
+    onProgress?: (event: QcfProgressEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
       const worker = new Worker(new URL('../workers/qcfUnzipWorker.ts', import.meta.url), {
         type: 'module',
       });
@@ -355,14 +387,225 @@ class MushafFontServiceImpl {
         fallbackUrl: QCF_FONT_PACK_PROXY_URL,
       } satisfies WorkerInMessage);
     });
+  }
 
-    const verified = await verifyStoredPackIntegrity();
-    if (!verified.valid) {
-      await clearAllFontStorage().catch(() => {});
+  private async runMainThreadRangedFetchIntoWorker(
+    onProgress?: (event: QcfProgressEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const ac = new AbortController();
+    this.activeDownloadAbortController = ac;
+    const onExternalAbort = () => ac.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', onExternalAbort, { once: true });
+      window.addEventListener('beforeunload', onExternalAbort, { once: true });
+    }
+
+    const worker = new Worker(new URL('../workers/qcfUnzipWorker.ts', import.meta.url), {
+      type: 'module',
+    });
+    this.activeWorker = worker;
+
+    const workerDone = new Promise<void>((resolve, reject) => {
+      worker.onmessage = (event: MessageEvent<WorkerOutMessage>) => {
+        const msg = event.data;
+        if (msg.type === 'progress') {
+          onProgress?.({
+            percent: msg.percent,
+            stage: msg.stage,
+            detail: msg.detail,
+          });
+        } else if (msg.type === 'complete') {
+          resolve();
+        } else if (msg.type === 'error') {
+          reject(new QcfPackError(msg.category, msg.message));
+        }
+      };
+      worker.onerror = (err) => {
+        reject(
+          new QcfPackError(
+            'integrity',
+            `تعذر تشغيل عامل فك الضغط في الخلفية: ${err.message || 'خطأ غير معروف'}`,
+          ),
+        );
+      };
+    });
+
+    const fetchRangeChunk = async (
+      start: number,
+      end: number,
+    ): Promise<{ response: Response; bytes?: Uint8Array }> => {
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt <= 2; attempt++) {
+        if (ac.signal.aborted) {
+          throw new QcfPackError('cancelled', 'تم إلغاء تنزيل خطوط المصحف.');
+        }
+        try {
+          if (attempt > 0) {
+            await new Promise((r) => setTimeout(r, 500 * attempt));
+          }
+          const url = buildRangedProxyUrl(QCF_FONT_PACK_PROXY_URL, start, end);
+          const response = await fetch(url, {
+            method: 'GET',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            redirect: 'follow',
+            headers: {
+              Range: `bytes=${start}-${end}`,
+            },
+            signal: ac.signal,
+          });
+          if (!response.ok) {
+            throw new QcfPackError(
+              'network',
+              `رفض الخادم طلب حزمة الخطوط (HTTP ${response.status}).`,
+            );
+          }
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          if (contentType.includes('text/html') || contentType.includes('application/json')) {
+            throw new QcfPackError(
+              'integrity',
+              `استجاب الخادم بملف غير مضغوط (${contentType}) بدل حزمة ZIP.`,
+            );
+          }
+          if (response.status === 206) {
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            return { response, bytes };
+          }
+          return { response };
+        } catch (err) {
+          if (
+            (err instanceof DOMException && err.name === 'AbortError') ||
+            (err instanceof Error && err.name === 'AbortError') ||
+            (err instanceof QcfPackError && err.category === 'cancelled')
+          ) {
+            throw new QcfPackError('cancelled', 'تم إلغاء تنزيل خطوط المصحف.');
+          }
+          lastErr = err;
+        }
+      }
+      if (lastErr instanceof QcfPackError) throw lastErr;
       throw new QcfPackError(
-        verified.errorCategory ?? 'integrity',
-        verified.reason ?? 'فشل التحقق النهائي من سلامة الخطوط المخزنة.',
+        'network',
+        `تعذر الاتصال بمصدر خطوط المصحف عبر الشبكة: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
       );
+    };
+
+    try {
+      onProgress?.({ percent: 5, stage: 'إعادة الاتصال بمصدر خطوط المصحف...' });
+
+      const first = await fetchRangeChunk(0, QCF_RANGE_CHUNK_BYTES - 1);
+      if (first.response.status === 206 && first.bytes) {
+        const range = parseContentRangeHeader(first.response.headers.get('content-range'));
+        if (!range || range.start !== 0 || range.total < QCF_MIN_PACK_BYTES) {
+          throw new QcfPackError('integrity', 'نطاق البيانات المستلم من الخادم غير صالح.');
+        }
+        if (!hasZipMagicHeader(first.bytes)) {
+          throw new QcfPackError(
+            'integrity',
+            'الاستجابة المستلمة ليست ملف ZIP صالحاً (تم رفض صفحة خطأ أو صيغة غير مدعومة).',
+          );
+        }
+
+        worker.postMessage({
+          type: 'begin_stream',
+          totalBytes: range.total,
+        } satisfies WorkerInMessage);
+
+        const firstBuf = first.bytes.buffer as ArrayBuffer;
+        worker.postMessage({ type: 'stream_chunk', data: firstBuf } satisfies WorkerInMessage, [
+          firstBuf,
+        ]);
+
+        let offset = range.end + 1;
+        while (offset < range.total) {
+          if (ac.signal.aborted) {
+            throw new QcfPackError('cancelled', 'تم إلغاء تنزيل خطوط المصحف.');
+          }
+          const chunkEnd = Math.min(range.total - 1, offset + QCF_RANGE_CHUNK_BYTES - 1);
+          const next = await fetchRangeChunk(offset, chunkEnd);
+          if (next.response.status !== 206 || !next.bytes) {
+            throw new QcfPackError('network', 'انقطع التنزيل المتتابع لحزمة الخطوط.');
+          }
+          const nextRange = parseContentRangeHeader(next.response.headers.get('content-range'));
+          if (!nextRange || nextRange.start !== offset || nextRange.total !== range.total) {
+            throw new QcfPackError('integrity', 'تعارض ترتيب الأجزاء أثناء تنزيل حزمة الخطوط.');
+          }
+          const buf = next.bytes.buffer as ArrayBuffer;
+          worker.postMessage({ type: 'stream_chunk', data: buf } satisfies WorkerInMessage, [buf]);
+          offset = nextRange.end + 1;
+        }
+
+        worker.postMessage({
+          type: 'end_stream',
+          totalBytes: range.total,
+        } satisfies WorkerInMessage);
+      } else {
+        const contentLen = Number.parseInt(
+          first.response.headers.get('content-length') || '0',
+          10,
+        );
+        const totalExpected =
+          Number.isFinite(contentLen) && contentLen >= QCF_MIN_PACK_BYTES
+            ? contentLen
+            : QCF_EXPECTED_PACK_BYTES;
+        const reader = first.response.body?.getReader();
+        if (!reader) {
+          throw new QcfPackError('network', 'تعذر فتح تدفق البيانات لقراءة حزمة الخطوط.');
+        }
+
+        worker.postMessage({
+          type: 'begin_stream',
+          totalBytes: totalExpected,
+        } satisfies WorkerInMessage);
+
+        while (true) {
+          if (ac.signal.aborted) {
+            await reader.cancel().catch(() => {});
+            throw new QcfPackError('cancelled', 'تم إلغاء تنزيل خطوط المصحف.');
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            const copy = value.slice();
+            worker.postMessage(
+              { type: 'stream_chunk', data: copy.buffer } satisfies WorkerInMessage,
+              [copy.buffer],
+            );
+          }
+        }
+
+        worker.postMessage({
+          type: 'end_stream',
+          totalBytes: Number.isFinite(contentLen) && contentLen > 0 ? contentLen : 0,
+        } satisfies WorkerInMessage);
+      }
+
+      await workerDone;
+    } catch (err) {
+      try {
+        worker.postMessage({ type: 'cancel' } satisfies WorkerInMessage);
+      } catch {
+        // ignore
+      }
+      if (ac.signal.aborted) {
+        throw new QcfPackError('cancelled', 'تم إلغاء تنزيل خطوط المصحف.');
+      }
+      throw err;
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', onExternalAbort);
+        window.removeEventListener('beforeunload', onExternalAbort);
+      }
+      if (this.activeDownloadAbortController === ac) {
+        this.activeDownloadAbortController = null;
+      }
+      if (this.activeWorker === worker) {
+        this.activeWorker = null;
+      }
+      worker.terminate();
     }
   }
 
@@ -462,6 +705,10 @@ class MushafFontServiceImpl {
   }
 
   cancelDownload(): void {
+    if (this.activeDownloadAbortController) {
+      this.activeDownloadAbortController.abort();
+      this.activeDownloadAbortController = null;
+    }
     if (this.activeWorker) {
       try {
         this.activeWorker.postMessage({ type: 'cancel' } satisfies WorkerInMessage);
