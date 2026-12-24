@@ -84,9 +84,12 @@ export default function App() {
     [],
   );
 
+  const currentChapter = chapters.find((c) => c.id === selectedSurah) ?? null;
+
   const engine = useQuranTracking({
     currentSurah: selectedSurah,
     currentAyah: selectedAyah,
+    totalVersesCount: currentChapter?.versesCount ?? verses.length,
     onWordReveal: revealWord,
     onAyahCompleted: handleAyahCompleted,
   });
@@ -187,7 +190,6 @@ export default function App() {
     verses,
   ]);
 
-  const currentChapter = chapters.find((c) => c.id === selectedSurah) ?? null;
   const activeDisplayAyah = engine.isRecording ? engine.activeWord.ayah : selectedAyah;
 
   const orbState: VoiceOrbState = engine.isRecording
@@ -386,13 +388,15 @@ export default function App() {
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium">تنزيل النموذج الصوتي لأول مرة</span>
               <span dir="ltr" className="tabular-nums font-semibold">
-                {progressPct}%
+                {engine.downloadProgress !== null ? `${progressPct}%` : 'جارٍ التهيئة...'}
               </span>
             </div>
             <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/12">
               <div
-                className="h-full rounded-full bg-[#10B981] transition-all duration-150"
-                style={{ width: `${Math.max(4, progressPct)}%` }}
+                className={`h-full rounded-full bg-[#10B981] transition-all duration-150 ${
+                  engine.downloadProgress === null ? 'animate-pulse' : ''
+                }`}
+                style={{ width: `${engine.downloadProgress !== null ? Math.max(4, progressPct) : 35}%` }}
               />
             </div>
           </div>

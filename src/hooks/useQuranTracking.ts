@@ -15,6 +15,12 @@ import {
   mapEngineStatusToPhase,
   type EngineReadinessPhase,
 } from '../utils/arabicLabels';
+import {
+  FIRST_LOAD_BANNER_DELAY_MS,
+  getNextAyahInSurah,
+  isActiveModelLoadingStatus,
+  shouldShowFirstLoadBanner,
+} from '../utils/trackingLifecycle';
 
 export interface ActiveWordCursor {
   surah: number;
@@ -57,6 +63,7 @@ export interface EngineDiagnosticsSnapshot {
 interface UseQuranTrackingOptions {
   currentSurah: number;
   currentAyah: number;
+  totalVersesCount?: number;
   onWordReveal?: (ayah: number, wordIndex: number) => void;
   onAyahCompleted?: (surah: number, ayah: number) => void;
 }
@@ -88,6 +95,7 @@ function normalizeEngineError(err: unknown): EngineErrorDisplay {
 export function useQuranTracking({
   currentSurah,
   currentAyah,
+  totalVersesCount = 0,
   onWordReveal,
   onAyahCompleted,
 }: UseQuranTrackingOptions) {
@@ -97,6 +105,14 @@ export function useQuranTracking({
   const audioEnergyRef = useRef<number>(0);
   const currentSurahRef = useRef<number>(currentSurah);
   currentSurahRef.current = currentSurah;
+  const currentAyahRef = useRef<number>(currentAyah);
+  currentAyahRef.current = currentAyah;
+  const totalVersesCountRef = useRef<number>(totalVersesCount);
+  totalVersesCountRef.current = totalVersesCount;
+  const settledAyahsRef = useRef<Set<string>>(new Set());
+  const advancingAyahRef = useRef<string | null>(null);
+  const lastLoggedHeardRef = useRef<string>('');
+  const loadingDelayTimerRef = useRef<number | null>(null);
 
   const callbacksRef = useRef({ onWordReveal, onAyahCompleted });
   callbacksRef.current = { onWordReveal, onAyahCompleted };
@@ -107,6 +123,7 @@ export function useQuranTracking({
   const [isToggling, setIsToggling] = useState<boolean>(false);
   const [downloadProgress, setDownloadProgress] = useState<EngineDownloadProgress | null>(null);
   const [firstLoadDone, setFirstLoadDone] = useState<boolean>(false);
+  const [loadingExceededDelay, setLoadingExceededDelay] = useState<boolean>(false);
   const [activeWord, setActiveWord] = useState<ActiveWordCursor>({
     surah: currentSurah,
     ayah: currentAyah,
@@ -131,7 +148,46 @@ export function useQuranTracking({
   );
   const [diagTick, setDiagTick] = useState<number>(0);
 
-  // Decay audioEnergyRef gently between word progress ticks for smooth VoiceOrb ribbons
+  const logClientDiagnosis = useCallback(async (reason: string) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const client = (
+      engine.modelManager as unknown as {
+        _client?: { diagnose?: () => Promise<unknown> } | null;
+      }
+    )._client;
+    if (!client?.diagnose) return;
+    try {
+      const diag = await client.diagnose();
+      console.info(`[QuranTracking] client.diagnose (${reason}):`, diag);
+      setDiagTick((t) => t + 1);
+    } catch (diagErr) {
+      console.warn(`[QuranTracking] client.diagnose error (${reason}):`, diagErr);
+    }
+  }, []);
+
+  // Only show the first-load banner when active model loading genuinely exceeds 2 real seconds
+  useEffect(() => {
+    if (!firstLoadDone && isActiveModelLoadingStatus(status)) {
+      if (loadingDelayTimerRef.current === null && !loadingExceededDelay) {
+        loadingDelayTimerRef.current = window.setTimeout(() => {
+          loadingDelayTimerRef.current = null;
+          setLoadingExceededDelay(true);
+        }, FIRST_LOAD_BANNER_DELAY_MS);
+      }
+      return;
+    }
+
+    if (loadingDelayTimerRef.current !== null) {
+      window.clearTimeout(loadingDelayTimerRef.current);
+      loadingDelayTimerRef.current = null;
+    }
+    if (loadingExceededDelay) {
+      setLoadingExceededDelay(false);
+    }
+  }, [firstLoadDone, loadingExceededDelay, status]);
+
+  // Decay audioEnergyRef gently + stream moment-by-moment heardText to console while recording
   useEffect(() => {
     if (!isRecording) {
       audioEnergyRef.current = 0;
@@ -139,13 +195,79 @@ export function useQuranTracking({
     }
     const id = window.setInterval(() => {
       audioEnergyRef.current = Math.max(0.18, audioEnergyRef.current * 0.84);
-    }, 80);
+      const engine = engineRef.current;
+      if (!engine) return;
+
+      const latestHeard = engine.heardText;
+      if (latestHeard && latestHeard !== lastLoggedHeardRef.current) {
+        lastLoggedHeardRef.current = latestHeard;
+        setHeardText(latestHeard);
+        const st = engine.alignment.state;
+        console.info('[QuranTracking] engine.heardText:', latestHeard, {
+          target: `${st.surah}:${st.ayah}`,
+          wordIndex: st.visualWord,
+          progress: Number(st.progress.toFixed(2)),
+          ayahDone: st.ayahDone,
+        });
+      }
+
+      // Sync UI if underlying SDK session ended unexpectedly (e.g. tab hidden / mic lost)
+      const sessionState = (
+        engine.modelManager.activeSession as unknown as { _state?: string } | null
+      )?._state;
+      if (!engine.isRecording) {
+        setIsRecording(false);
+      } else if (sessionState && sessionState !== 'open') {
+        console.warn('[QuranTracking] SDK session closed unexpectedly:', sessionState);
+        void engine.cancelRecitation().catch(() => {});
+        setIsRecording(false);
+      }
+    }, 180);
     return () => window.clearInterval(id);
   }, [isRecording]);
 
   // Instantiate Warm Singleton QuranTrackingEngine ONCE at app mount and call init()
   useEffect(() => {
     const apiKey = (import.meta.env.VITE_QURANLAB_KEY ?? '').trim();
+
+    const syncHeardTextFromEngine = (meta?: Record<string, unknown>) => {
+      const latestHeard = engineRef.current?.heardText ?? '';
+      if (latestHeard && latestHeard !== lastLoggedHeardRef.current) {
+        lastLoggedHeardRef.current = latestHeard;
+        setHeardText(latestHeard);
+        console.info('[QuranTracking] engine.heardText:', latestHeard, meta ?? {});
+      }
+    };
+
+    const handleWordChange = (surah: number, ayah: number, wordIndex: number) => {
+      setActiveWord({ surah, ayah, wordIndex });
+      setLastActivityAtMs(Date.now());
+      audioEnergyRef.current = 0.85;
+      setVisitedAyahs((prev) => (prev.includes(ayah) ? prev : [...prev, ayah]));
+      syncHeardTextFromEngine({ event: 'wordChange', surah, ayah, wordIndex });
+      callbacksRef.current.onWordReveal?.(ayah, wordIndex);
+    };
+
+    const handleWordProgress = (progress: WordProgress) => {
+      setWordProgress(progress);
+      setActiveWord((prev) =>
+        prev.surah === progress.surah &&
+        prev.ayah === progress.ayah &&
+        prev.wordIndex === progress.wordIndex
+          ? prev
+          : { surah: progress.surah, ayah: progress.ayah, wordIndex: progress.wordIndex },
+      );
+      setLastActivityAtMs(Date.now());
+      audioEnergyRef.current = Math.min(1, 0.45 + progress.progress * 0.55);
+      syncHeardTextFromEngine({
+        event: 'wordProgress',
+        surah: progress.surah,
+        ayah: progress.ayah,
+        wordIndex: progress.wordIndex,
+        progress: Number(progress.progress.toFixed(2)),
+      });
+      callbacksRef.current.onWordReveal?.(progress.ayah, progress.wordIndex);
+    };
 
     const engine = new QuranTrackingEngine({
       key: apiKey,
@@ -156,7 +278,8 @@ export function useQuranTracking({
         enableEarlyMatching: true,
         liveConfidenceFloor: 0.75,
         liveWindowWords: 2,
-        endOnSilenceMs: 1500,
+        // Disable auto-stop on short 1.5s silence so reciter pauses between ayahs or in Hifdh keep mic alive
+        endOnSilenceMs: 0,
       },
       onModelProgress: (fraction, loadedBytes, totalBytes) => {
         if (fraction >= 1) {
@@ -169,13 +292,14 @@ export function useQuranTracking({
           setDownloadProgress({ fraction, loadedBytes, totalBytes });
         }
       },
-      onStatus: (nextStatus) => {
+      onStatus: (nextStatus, detail?: string) => {
         setStatus(nextStatus);
         if (nextStatus === 'ready') {
           firstLoadDoneRef.current = true;
           setFirstLoadDone(true);
           setDownloadProgress(null);
           setError(null);
+          void logClientDiagnosis('ready');
         }
         if (nextStatus === 'listening') {
           setIsRecording(true);
@@ -183,34 +307,13 @@ export function useQuranTracking({
         } else {
           setIsRecording(false);
         }
+        if (nextStatus === 'error' && detail) {
+          console.error('[QuranTracking] engine error status:', detail);
+        }
         setDiagTick((t) => t + 1);
       },
-      onWordChange: (surah, ayah, wordIndex) => {
-        setActiveWord({ surah, ayah, wordIndex });
-        setLastActivityAtMs(Date.now());
-        audioEnergyRef.current = 0.85;
-        setVisitedAyahs((prev) => (prev.includes(ayah) ? prev : [...prev, ayah]));
-        if (engineRef.current?.heardText) {
-          setHeardText(engineRef.current.heardText);
-        }
-        callbacksRef.current.onWordReveal?.(ayah, wordIndex);
-      },
-      onWordProgress: (progress) => {
-        setWordProgress(progress);
-        setActiveWord((prev) =>
-          prev.surah === progress.surah &&
-          prev.ayah === progress.ayah &&
-          prev.wordIndex === progress.wordIndex
-            ? prev
-            : { surah: progress.surah, ayah: progress.ayah, wordIndex: progress.wordIndex },
-        );
-        setLastActivityAtMs(Date.now());
-        audioEnergyRef.current = Math.min(1, 0.45 + progress.progress * 0.55);
-        if (engineRef.current?.heardText) {
-          setHeardText(engineRef.current.heardText);
-        }
-        callbacksRef.current.onWordReveal?.(progress.ayah, progress.wordIndex);
-      },
+      onWordChange: handleWordChange,
+      onWordProgress: handleWordProgress,
       onWordEvaluated: (ev) => {
         const wKey = `${ev.ayah}:${ev.wordIndex}`;
         setEvaluationsByKey((prev) => ({
@@ -220,21 +323,77 @@ export function useQuranTracking({
         callbacksRef.current.onWordReveal?.(ev.ayah, ev.wordIndex);
       },
       onAyahComplete: ({ surah, ayah }) => {
+        const settledKey = `${surah}:${ayah}`;
         setCompletedAyahs((prev) => {
+          if (prev.has(ayah)) return prev;
           const next = new Set(prev);
           next.add(ayah);
           return next;
         });
         setVisitedAyahs((prev) => (prev.includes(ayah) ? prev : [...prev, ayah]));
-        callbacksRef.current.onAyahCompleted?.(surah, ayah);
+        if (!settledAyahsRef.current.has(settledKey)) {
+          settledAyahsRef.current.add(settledKey);
+          callbacksRef.current.onAyahCompleted?.(surah, ayah);
+        }
       },
       onReanchor: (reason, fromWord, toWord) => {
         setReanchorNotice({
           reason,
           fromWord,
           toWord,
-          ayah: engineRef.current?.alignment.ayah ?? currentSurahRef.current,
+          ayah: engineRef.current?.alignment.ayah ?? currentAyahRef.current,
         });
+      },
+    });
+
+    // Wire AlignmentEngine.onAyahSettled so continuous recitation advances smoothly to the next ayah
+    // using engine.setAyah(surah, nextAyah) WITHOUT stopping the microphone (src/engine remains read-only).
+    engine.alignment.setHandlers({
+      onWordChange: handleWordChange,
+      onWordProgress: handleWordProgress,
+      onAyahSettled: (settledSurah, settledAyah) => {
+        const settledKey = `${settledSurah}:${settledAyah}`;
+        if (settledAyahsRef.current.has(settledKey)) return;
+        settledAyahsRef.current.add(settledKey);
+
+        setCompletedAyahs((prev) => {
+          const next = new Set(prev);
+          next.add(settledAyah);
+          return next;
+        });
+        setVisitedAyahs((prev) => (prev.includes(settledAyah) ? prev : [...prev, settledAyah]));
+        callbacksRef.current.onAyahCompleted?.(settledSurah, settledAyah);
+
+        if (!engine.isRecording) return;
+
+        const nextAyah = getNextAyahInSurah(settledAyah, totalVersesCountRef.current);
+        if (nextAyah === null) return;
+
+        const transitionKey = `${settledSurah}:${nextAyah}`;
+        if (advancingAyahRef.current === transitionKey) return;
+        advancingAyahRef.current = transitionKey;
+
+        setActiveWord({ surah: settledSurah, ayah: nextAyah, wordIndex: 0 });
+        setWordProgress(null);
+        setVisitedAyahs((prev) => (prev.includes(nextAyah) ? prev : [...prev, nextAyah]));
+
+        console.info('[QuranTracking] Ayah settled -> advancing without stopping mic:', {
+          surah: settledSurah,
+          completedAyah: settledAyah,
+          nextAyah,
+        });
+
+        void engine
+          .setAyah(settledSurah, nextAyah)
+          .catch((advanceErr) => {
+            console.error('[QuranTracking] Failed to advance to next ayah:', advanceErr);
+            setError(normalizeEngineError(advanceErr));
+          })
+          .finally(() => {
+            if (advancingAyahRef.current === transitionKey) {
+              advancingAyahRef.current = null;
+            }
+          });
       },
     });
 
@@ -242,10 +401,14 @@ export function useQuranTracking({
     const teardown = engine.init();
 
     return () => {
+      if (loadingDelayTimerRef.current !== null) {
+        window.clearTimeout(loadingDelayTimerRef.current);
+        loadingDelayTimerRef.current = null;
+      }
       teardown();
       engineRef.current = null;
     };
-  }, []);
+  }, [logClientDiagnosis]);
 
   // Keep UI cursor synchronized when user navigates surah/ayah while idle
   useEffect(() => {
@@ -259,6 +422,13 @@ export function useQuranTracking({
     if (engine) {
       engine.clearHighlightsForwardFrom(surah, fromAyah);
     }
+    for (const key of Array.from(settledAyahsRef.current)) {
+      const [sStr, aStr] = key.split(':');
+      if (Number(sStr) === surah && Number(aStr) >= fromAyah) {
+        settledAyahsRef.current.delete(key);
+      }
+    }
+    advancingAyahRef.current = null;
     setEvaluationsByKey((prev) => {
       const next: Record<string, WordEvaluation> = {};
       for (const [key, val] of Object.entries(prev)) {
@@ -287,6 +457,9 @@ export function useQuranTracking({
     if (engine) {
       engine.store.clearAll();
     }
+    settledAyahsRef.current.clear();
+    advancingAyahRef.current = null;
+    lastLoggedHeardRef.current = '';
     setEvaluationsByKey({});
     setCompletedAyahs(new Set());
     setReanchorNotice(null);
@@ -347,6 +520,9 @@ export function useQuranTracking({
       const engine = engineRef.current;
       if (!engine || isTogglingRef.current) return;
 
+      const targetSurah = surah >= 1 ? surah : currentSurahRef.current;
+      const targetAyah = ayah >= 1 ? ayah : currentAyahRef.current;
+
       isTogglingRef.current = true;
       setIsToggling(true);
       setError(null);
@@ -356,8 +532,11 @@ export function useQuranTracking({
           setIsEvaluating(true);
           try {
             const evaluation = await engine.stopRecitation();
+            advancingAyahRef.current = null;
             setIsRecording(false);
             setHeardText(engine.heardText);
+            console.info('[QuranTracking] engine.heardText (final):', engine.heardText);
+            void logClientDiagnosis('stopRecitation');
             if (evaluation && evaluation.heardOnly) {
               syncNeutralFromStore(evaluation.surah, evaluation.ayah, evaluation.words.length);
             }
@@ -366,26 +545,50 @@ export function useQuranTracking({
             setDiagTick((t) => t + 1);
           }
         } else {
-          // Clear current ayah onward in UI synchronously with engine's clearSurahFromAyah
+          // Reset settled tracking for current ayah onward synchronously with engine's clearSurahFromAyah
+          for (const key of Array.from(settledAyahsRef.current)) {
+            const [sStr, aStr] = key.split(':');
+            if (Number(sStr) === targetSurah && Number(aStr) >= targetAyah) {
+              settledAyahsRef.current.delete(key);
+            }
+          }
+          advancingAyahRef.current = null;
+          lastLoggedHeardRef.current = '';
+
+          // Guarantee engine readiness and ayah reference availability BEFORE opening microphone take
+          const ready = await engine.modelManager.ensureEngineReady();
+          if (!ready || !engine.modelManager.model) {
+            throw new Error('needs_connection: model not ready and download was declined or failed.');
+          }
+          const modelRef = engine.modelManager.model.reference;
+          if (modelRef) {
+            await modelRef.fetch();
+          }
+
           setEvaluationsByKey((prev) => {
             const next: Record<string, WordEvaluation> = {};
             for (const [k, v] of Object.entries(prev)) {
-              if (v.ayah < ayah) next[k] = v;
+              if (v.ayah < targetAyah) next[k] = v;
             }
             return next;
           });
           setCompletedAyahs((prev) => {
             const next = new Set<number>();
             for (const a of prev) {
-              if (a < ayah) next.add(a);
+              if (a < targetAyah) next.add(a);
             }
             return next;
           });
+          setActiveWord({ surah: targetSurah, ayah: targetAyah, wordIndex: 0 });
+          setWordProgress(null);
           setReanchorNotice(null);
           setLastActivityAtMs(Date.now());
-          await engine.startRecitation(surah, ayah);
+
+          // Opens real device microphone (model.listen() without sampleClips / mock timers)
+          await engine.startRecitation(targetSurah, targetAyah);
           setIsRecording(true);
-          setVisitedAyahs((prev) => (prev.includes(ayah) ? prev : [...prev, ayah]));
+          setVisitedAyahs((prev) => (prev.includes(targetAyah) ? prev : [...prev, targetAyah]));
+          void logClientDiagnosis('startRecitation');
           setDiagTick((t) => t + 1);
         }
       } catch (err) {
@@ -397,7 +600,7 @@ export function useQuranTracking({
         setIsToggling(false);
       }
     },
-    [syncNeutralFromStore],
+    [logClientDiagnosis, syncNeutralFromStore],
   );
 
   const startNewRound = useCallback(
@@ -417,6 +620,7 @@ export function useQuranTracking({
   const cancelActiveTake = useCallback(async () => {
     const engine = engineRef.current;
     if (!engine) return;
+    advancingAyahRef.current = null;
     if (engine.isRecording) {
       await engine.cancelRecitation().catch(() => {});
       setIsRecording(false);
@@ -464,10 +668,13 @@ export function useQuranTracking({
 
   const showFirstLoadProgress = useMemo(
     () =>
-      !firstLoadDone &&
-      (status === 'downloading' ||
-        (downloadProgress !== null && downloadProgress.fraction < 1)),
-    [downloadProgress, firstLoadDone, status],
+      shouldShowFirstLoadBanner({
+        firstLoadDone,
+        status,
+        loadingExceededDelay,
+        fraction: downloadProgress?.fraction ?? null,
+      }),
+    [downloadProgress?.fraction, firstLoadDone, loadingExceededDelay, status],
   );
 
   const diagnostics: EngineDiagnosticsSnapshot = useMemo(() => {

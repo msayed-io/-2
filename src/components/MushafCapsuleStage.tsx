@@ -16,6 +16,7 @@ import {
   formatReciterErrorAr,
   toArabicIndic,
 } from '../utils/arabicLabels';
+import { clampWordIndexForAyah } from '../utils/trackingLifecycle';
 import { tokenizeUthmaniAyah } from '../utils/uthmaniText';
 
 interface CapsuleRect {
@@ -146,25 +147,41 @@ export function MushafCapsuleStage({
     }));
   }, [verses]);
 
+  const wordCountByAyah = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const { verse, parsed } of tokenizedVerses) {
+      map.set(verse.ayah, parsed.phoneticWordCount);
+    }
+    return map;
+  }, [tokenizedVerses]);
+
   const activeWordKey = useMemo(() => {
     if (
       wordProgress &&
       chapter?.id === wordProgress.surah &&
-      verses.some((v) => v.ayah === wordProgress.ayah)
+      wordCountByAyah.has(wordProgress.ayah)
     ) {
-      return `${wordProgress.ayah}:${wordProgress.wordIndex}`;
+      const clamped = clampWordIndexForAyah(
+        wordProgress.wordIndex,
+        wordCountByAyah.get(wordProgress.ayah) ?? 0,
+      );
+      return `${wordProgress.ayah}:${clamped}`;
     }
     if (
       chapter?.id === activeWord.surah &&
-      verses.some((v) => v.ayah === activeWord.ayah)
+      wordCountByAyah.has(activeWord.ayah)
     ) {
-      return `${activeWord.ayah}:${activeWord.wordIndex}`;
+      const clamped = clampWordIndexForAyah(
+        activeWord.wordIndex,
+        wordCountByAyah.get(activeWord.ayah) ?? 0,
+      );
+      return `${activeWord.ayah}:${clamped}`;
     }
-    const fallbackAyah = verses.some((v) => v.ayah === selectedAyah)
+    const fallbackAyah = wordCountByAyah.has(selectedAyah)
       ? selectedAyah
       : verses[0]?.ayah;
     return fallbackAyah !== undefined ? `${fallbackAyah}:0` : null;
-  }, [activeWord, chapter?.id, selectedAyah, verses, wordProgress]);
+  }, [activeWord, chapter?.id, selectedAyah, verses, wordCountByAyah, wordProgress]);
 
   const subwordProgress = wordProgress
     ? Math.max(0.08, Math.min(1, wordProgress.progress))

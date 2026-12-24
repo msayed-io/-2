@@ -8,6 +8,13 @@ import {
   mapEngineStatusToPhase,
 } from './arabicLabels';
 import { tokenizeUthmaniAyah } from './uthmaniText';
+import {
+  FIRST_LOAD_BANNER_DELAY_MS,
+  clampWordIndexForAyah,
+  getNextAyahInSurah,
+  isActiveModelLoadingStatus,
+  shouldShowFirstLoadBanner,
+} from './trackingLifecycle';
 
 test('tokenizeUthmaniAyah separates phonetic words and standalone Quranic ornaments', () => {
   const res = tokenizeUthmaniAyah('وَمِنْ شَرِّ غَاسِقٍ ۞ إِذَا وَقَبَ');
@@ -58,4 +65,60 @@ test('engine exports official disclaimer and augmentSessionError populates fix',
   const augmented = augmentSessionError({ code: 'microphone_denied', message: 'Denied' });
   assert.equal(augmented.code, 'microphone_denied');
   assert.ok(augmented.fix && augmented.fix.length > 0);
+});
+
+test('first-load banner stays hidden below 2 seconds and shows only during real active load > 2s', () => {
+  assert.equal(FIRST_LOAD_BANNER_DELAY_MS, 2000);
+  assert.equal(isActiveModelLoadingStatus('downloading'), true);
+  assert.equal(isActiveModelLoadingStatus('warming'), true);
+  assert.equal(isActiveModelLoadingStatus('ready'), false);
+
+  assert.equal(
+    shouldShowFirstLoadBanner({
+      firstLoadDone: false,
+      status: 'downloading',
+      loadingExceededDelay: false,
+      fraction: 0.2,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowFirstLoadBanner({
+      firstLoadDone: false,
+      status: 'warming',
+      loadingExceededDelay: true,
+      fraction: null,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowFirstLoadBanner({
+      firstLoadDone: true,
+      status: 'warming',
+      loadingExceededDelay: true,
+      fraction: 0.5,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowFirstLoadBanner({
+      firstLoadDone: false,
+      status: 'downloading',
+      loadingExceededDelay: true,
+      fraction: 1,
+    }),
+    false,
+  );
+});
+
+test('getNextAyahInSurah and clampWordIndexForAyah handle multi-ayah transitions safely', () => {
+  assert.equal(getNextAyahInSurah(1, 7), 2);
+  assert.equal(getNextAyahInSurah(6, 7), 7);
+  assert.equal(getNextAyahInSurah(7, 7), null);
+  assert.equal(getNextAyahInSurah(0, 7), null);
+
+  assert.equal(clampWordIndexForAyah(0, 4), 0);
+  assert.equal(clampWordIndexForAyah(3, 4), 3);
+  assert.equal(clampWordIndexForAyah(5, 4), 3);
+  assert.equal(clampWordIndexForAyah(-1, 4), 0);
 });
