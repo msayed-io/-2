@@ -1,0 +1,11 @@
+node_modules/
+build/
+dist/
+coverage/
+.vercel/
+.playwright-cli/
+.DS_Store
+*.log
+.env*
+!.env.example
+.agents/skills/quranlab-sdk/quranlab-sdk.checked

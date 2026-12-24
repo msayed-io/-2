@@ -1,11 +1,50 @@
-<div align="center">
+# مُرتَّل — تلاوة القرآن الكريم بالرسم العثماني
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+تطبيق ويب عربي لتلاوة القرآن الكريم **بالرسم العثماني الأصلي** لمجمع الملك فهد لطباعة المصحف الشريف (جميع السور الـ 114، 6,236 آية برواية حفص عن عاصم)، مربوط بحزمة **Quran Lab TajweedFormer SDK 4** للتعرف الصوتي المحلي داخل المتصفح مع محرك التقييم المعاير الموثّق.
 
-  <h1>Built with AI Studio</h2>
+## المزايا
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **الخط العثماني الأصلي محلياً**: خط `KFGQPC Uthmanic Hafs` (`public/fonts/UthmanicHafs1Ver18.woff2`) محمّل مباشرةً داخل التطبيق مع حفظ طويل الأمد (Immutable Caching).
+- **القرآن الكريم كاملاً**: جميع السور الـ 114 وملفاتها في `public/data/surahs/` جاهزة دون اعتماد خارجي وقت التشغيل.
+- **التعرف الصوتي المحلي (On-Device)**: عبر `@quran-lab/tajweedformer@4.1.2` داخل متصفح المتعلم.
+- **محرك التقييم المعاير**: `src/engine/feedbackEngine.ts` مطابق بالكامل لمواصفات مختبر القرآن ويمر بجميع متجهات الاختبار الرسمية (`29/29`).
+- **الوضع النهاري والليلي** ومراجع أحكام التجويد الموثّقة مباشرةً من `Quran-Lab/quran-tajweed-phonetics`.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## التشغيل محلياً
 
-</div>
+```bash
+npm install
+# أنشئ ملف .env.development.local وضع فيه مفتاح التطوير:
+# VITE_QURANLAB_KEY=qlk_v1_...
+npm run dev
+```
+
+اختبار محرك التقييم المعاير مقابل متجهات مختبر القرآن:
+
+```bash
+npm test
+```
+
+## النشر على Vercel (خطوة بخطوة)
+
+المشروع مجهّز بالكامل لـ **Vercel** عبر ملف `vercel.json` (يتضمن إعدادات Vite، وإعادة التوجيه للـ SPA، وسياسات `Content-Security-Policy` الكاملة لمختبر القرآن، و`Permissions-Policy: microphone=(self)`، والتخزين المؤقت للخطوط والبيانات):
+
+1. **ارفع الكود إلى مستودع GitHub / GitLab / Bitbucket** (ملفات `.env*.local` متجاهلة تلقائياً في `.gitignore` ولن تُرفع).
+2. **افتح Vercel** → `Add New...` → `Project` → اختر المستودع.
+   - سيتم اكتشاف الإعدادات تلقائياً من `vercel.json` (`Build Command: npm run build`, `Output Directory: dist`).
+3. **أضف متغير البيئة في Vercel**:
+   - ادخل إلى `Project Settings` → `Environment Variables`.
+   - أضف المتغير:
+     - **Name:** `VITE_QURANLAB_KEY`
+     - **Value:** مفتاح الويب الخاص بك من `sdk.quranlab.ai`
+4. **أضف رابط موقعك على Vercel في لوحة مختبر القرآن**:
+   - بعد أول نشر، انسخ رابط موقعك (مثل `https://your-app.vercel.app`).
+   - افتح مفتاحك في `https://sdk.quranlab.ai` وأضف الرابط (بدون `/` في النهاية) ضمن النطاقات المسموحة (`Allowed origins`).
+5. **أعد النشر (Redeploy)** إذا أضفت متغير البيئة بعد أول نشر.
+
+## ملاحظات الترخيص والخصوصية
+
+هذا التطبيق مجاني وغير ربحي وفق ترخيص **Quran-Lab No-Profit License 1.3 (NPL-1.3)**:
+- لا يجوز وضع أي ميزة مدعومة بالنموذج خلف دفع أو اشتراك.
+- لا تُقدَّم الملاحظات الآلية كفتوى أو حكم شرعي، ولا تغني عن القراءة على معلم متقن.
+- قد تسأل حزمة SDK المتعلم عبر نافذتها الرسمية عمّا إذا كان يرغب في مشاركة تسجيلاته مع مختبر القرآن؛ يُنصح بالإشارة إلى ذلك في سياسة الخصوصية لموقعك.

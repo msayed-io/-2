@@ -1,0 +1,6 @@
+{
+  "name": "مُرتَّل",
+  "description": "تطبيق عربي لتلاوة القرآن الكريم بالرسم العثماني الأصلي مع التعرف الصوتي المحلي ومحرك التقييم المعاير عبر Quran Lab TajweedFormer SDK 4.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
