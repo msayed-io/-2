@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Microphone,
   TajweedClient,
   TajweedError,
   type RecitedOutcome,
@@ -203,6 +204,10 @@ export function useTajweedSession() {
   const refCountByAyahRef = useRef<Map<number, number>>(new Map());
   const lastActivityAtRef = useRef<number>(0);
   const lastTokenSignatureRef = useRef<string>('');
+  const finishPromiseRef = useRef<Promise<TajweedHeads> | null>(null);
+  const cancelBeforeOpenRef = useRef<boolean>(false);
+  const micRef = useRef<Microphone | null>(null);
+  const audioEnergyRef = useRef<number>(0);
 
   const runOriginCheck = useCallback(async () => {
     const key = (import.meta.env.VITE_QURANLAB_KEY as string | undefined)?.trim();
@@ -659,7 +664,19 @@ export function useTajweedSession() {
       setLastTake(null);
 
       try {
+        cancelBeforeOpenRef.current = false;
+        finishPromiseRef.current = null;
+        if (!opts.from) {
+          setListening(true);
+          setActiveSource('mic');
+        }
         const { client, model } = await ensureReady();
+
+        if (cancelBeforeOpenRef.current) {
+          setListening(false);
+          setActiveSource(null);
+          return null;
+        }
 
         // Prepare phonetic reference timeline across the active Mushaf page/window
         const refEntries = await loadAyahReferencesForRange(
@@ -668,6 +685,12 @@ export function useTajweedSession() {
           opts.ayah,
           opts.verses,
         );
+        if (cancelBeforeOpenRef.current) {
+          setListening(false);
+          setActiveSource(null);
+          return null;
+        }
+
         displayCountByAyahRef.current.clear();
         refCountByAyahRef.current.clear();
         for (const e of refEntries) {
@@ -692,24 +715,81 @@ export function useTajweedSession() {
         setListening(true);
         setActiveSource(opts.from ? 'clip' : 'mic');
 
-        const session = await model.listen(
-          opts.from
-            ? {
-                from: opts.from,
-                heads: ENGINE_HEADS,
-                pace: 'fast',
-                backend: 'cpu',
-              }
-            : {
-                heads: ENGINE_HEADS,
-                endOnSilenceMs: 1500,
-                backend: 'auto',
-              },
-        );
+        audioEnergyRef.current = 0;
+
+        let mic: Microphone | null = null;
+        let session: TajweedSession;
+
+        if (opts.from) {
+          session = await model.listen({
+            from: opts.from,
+            heads: ENGINE_HEADS,
+            pace: 'fast',
+            backend: 'cpu',
+          });
+        } else {
+          mic = await Microphone.open();
+          micRef.current = mic;
+          if (cancelBeforeOpenRef.current) {
+            mic.close();
+            micRef.current = null;
+            setListening(false);
+            setActiveSource(null);
+            return null;
+          }
+          session = model.session({
+            sampleRate: Math.round(mic.sampleRate),
+            heads: ENGINE_HEADS,
+            endOnSilenceMs: 0,
+            backend: 'auto',
+          });
+        }
+
         sessionRef.current = session;
+        if (cancelBeforeOpenRef.current) {
+          if (mic) {
+            mic.close();
+            micRef.current = null;
+          }
+          await session.cancel().catch(() => {});
+          sessionRef.current = null;
+          audioEnergyRef.current = 0;
+          setListening(false);
+          setActiveSource(null);
+          return null;
+        }
+
+        // Pump single OS microphone stream at ~50Hz & measure true instantaneous RMS loudness
+        const micPumpPromise = mic
+          ? (async () => {
+              try {
+                for await (const block of mic.samples()) {
+                  if (cancelBeforeOpenRef.current || sessionRef.current !== session) break;
+                  let sumSq = 0;
+                  for (let i = 0; i < block.length; i += 1) {
+                    const s = block[i];
+                    sumSq += s * s;
+                  }
+                  const rms = Math.sqrt(sumSq / Math.max(1, block.length));
+                  const db = 20 * Math.log10(Math.max(1e-5, rms));
+                  audioEnergyRef.current = Math.max(0, Math.min(1, (db + 52) / 36));
+                  try {
+                    session.push(block);
+                  } catch {
+                    break;
+                  }
+                }
+              } finally {
+                audioEnergyRef.current = 0;
+              }
+            })()
+          : Promise.resolve();
 
         let latestText = '';
         for await (const chunk of session.chunks) {
+          if (opts.from) {
+            audioEnergyRef.current = chunk.speech ? 0.72 : 0.12;
+          }
           latestText = chunk.decoded.text;
           const sig = `${chunk.decoded.settled}:${chunk.decoded.tokens.length}:${latestText.length}`;
           if (sig !== lastTokenSignatureRef.current) {
@@ -733,7 +813,18 @@ export function useTajweedSession() {
           }
         }
 
-        const wholeHeads = await session.finish();
+        if (mic) {
+          mic.close();
+          micRef.current = null;
+        }
+        await micPumpPromise;
+        audioEnergyRef.current = 0;
+
+        if (!finishPromiseRef.current) {
+          finishPromiseRef.current = session.finish();
+        }
+        const wholeHeads = await finishPromiseRef.current;
+        finishPromiseRef.current = null;
         sessionRef.current = null;
         setListening(false);
         setActiveSource(null);
@@ -772,6 +863,11 @@ export function useTajweedSession() {
 
         return { text: latestText, diagnosis: diag };
       } catch (err) {
+        if (micRef.current) {
+          micRef.current.close();
+          micRef.current = null;
+        }
+        audioEnergyRef.current = 0;
         sessionRef.current = null;
         setListening(false);
         setActiveSource(null);
@@ -830,26 +926,47 @@ export function useTajweedSession() {
   }, []);
 
   const stop = useCallback(async () => {
+    cancelBeforeOpenRef.current = true;
+    if (micRef.current) {
+      micRef.current.close();
+      micRef.current = null;
+    }
+    audioEnergyRef.current = 0;
     const s = sessionRef.current;
-    if (!s) return;
+    if (!s) {
+      setListening(false);
+      setActiveSource(null);
+      return;
+    }
     try {
-      await s.finish();
+      if (!finishPromiseRef.current) {
+        finishPromiseRef.current = s.finish();
+      }
+      await finishPromiseRef.current;
     } catch {
       // ignore if already ended
     }
-    sessionRef.current = null;
-    setListening(false);
-    setActiveSource(null);
   }, []);
 
   const cancel = useCallback(async () => {
+    cancelBeforeOpenRef.current = true;
+    if (micRef.current) {
+      micRef.current.close();
+      micRef.current = null;
+    }
+    audioEnergyRef.current = 0;
     const s = sessionRef.current;
-    if (!s) return;
+    if (!s) {
+      setListening(false);
+      setActiveSource(null);
+      return;
+    }
     try {
       await s.cancel();
     } catch {
       // ignore
     }
+    finishPromiseRef.current = null;
     sessionRef.current = null;
     setListening(false);
     setActiveSource(null);
@@ -932,5 +1049,6 @@ export function useTajweedSession() {
     cancel,
     refreshDiagnosis,
     retryInit: () => ensureReady(),
+    audioEnergyRef,
   };
 }

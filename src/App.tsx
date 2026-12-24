@@ -440,6 +440,7 @@ export default function App() {
       <BottomControlCapsule
         orbState={orbState}
         activeSource={sdk.activeSource}
+        audioEnergyRef={sdk.audioEnergyRef}
         disabled={sdk.status === 'loading'}
         hifdhMode={hifdhMode}
         canPrevAyah={Boolean(currentChapter && selectedAyah > 1 && !sdk.listening)}
