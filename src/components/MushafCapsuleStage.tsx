@@ -23,6 +23,11 @@ interface CapsuleRect {
 
 interface MushafCapsuleStageProps {
   chapter: ChapterMeta | null;
+  mushafPage: number;
+  qcfFontFamily: string | null;
+  qcfFontLoaded: boolean;
+  qcfFontLoading: boolean;
+  qcfFontError: string | null;
   verses: AyahVerse[];
   versesLoading: boolean;
   selectedAyah: number;
@@ -42,6 +47,7 @@ interface MushafCapsuleStageProps {
   onSkipToNextAyah: (nextAyah: number) => void;
   onRetryFromWord: (ayah: number, wordIndex: number) => void;
   onOpenRules: () => void;
+  onOpenFontManager: () => void;
 }
 
 const BISMILLAH_UTHMANI = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ';
@@ -94,6 +100,11 @@ function AyahMarker({ number }: { number: number }) {
 
 export function MushafCapsuleStage({
   chapter,
+  mushafPage,
+  qcfFontFamily,
+  qcfFontLoaded,
+  qcfFontLoading,
+  qcfFontError,
   verses,
   versesLoading,
   selectedAyah,
@@ -113,6 +124,7 @@ export function MushafCapsuleStage({
   onSkipToNextAyah,
   onRetryFromWord,
   onOpenRules,
+  onOpenFontManager,
 }: MushafCapsuleStageProps) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const wordRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -200,7 +212,7 @@ export function MushafCapsuleStage({
 
   useLayoutEffect(() => {
     updateCapsulePosition();
-  }, [updateCapsulePosition, tokenizedVerses, hifdhMode]);
+  }, [updateCapsulePosition, tokenizedVerses, hifdhMode, qcfFontLoaded, qcfFontFamily]);
 
   useEffect(() => {
     const sheet = sheetRef.current;
@@ -298,16 +310,43 @@ export function MushafCapsuleStage({
           </div>
         )}
 
-        {versesLoading ? (
-          <div className="py-24 text-center text-sm text-[#6B655B] dark:text-white/55">
-            جارٍ فتح صفحة المصحف...
+        {versesLoading || qcfFontLoading ? (
+          <div
+            data-testid="mushaf-page-loader"
+            className="py-24 text-center text-sm text-[#6B655B] dark:text-white/55"
+          >
+            {qcfFontLoading
+              ? `جارٍ تهيئة خط الصفحة ${toArabicIndic(mushafPage)}...`
+              : 'جارٍ فتح صفحة المصحف...'}
           </div>
         ) : (
-          <div
-            dir="rtl"
-            className="font-uthmani text-center text-[1.68rem] leading-[2.45] text-[#141413] sm:text-[2.45rem] sm:leading-[2.85] dark:text-[#F5F2EA]"
-          >
-            {tokenizedVerses.map(({ verse, parsed }) => {
+          <>
+            {qcfFontError && (
+              <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-4 py-2.5 text-xs text-[#92400E] dark:border-[#FBBF24]/30 dark:bg-[#F59E0B]/12 dark:text-[#FCD34D]">
+                <span>{qcfFontError}</span>
+                <button
+                  type="button"
+                  onClick={onOpenFontManager}
+                  className="rounded-full bg-[#141413] px-3 py-1 text-[11px] font-semibold text-white dark:bg-[#F5F2EA] dark:text-[#141413]"
+                >
+                  تنزيل خطوط المصحف
+                </button>
+              </div>
+            )}
+            <div
+              dir="rtl"
+              data-testid="mushaf-verses-stage"
+              data-mushaf-page={mushafPage}
+              data-qcf-font={qcfFontLoaded && qcfFontFamily ? qcfFontFamily : 'fallback'}
+              data-qcf-ready={qcfFontLoaded ? 'true' : 'false'}
+              style={
+                qcfFontLoaded && qcfFontFamily
+                  ? { fontFamily: `"${qcfFontFamily}", var(--font-uthmani)` }
+                  : undefined
+              }
+              className="font-uthmani text-center text-[1.68rem] leading-[2.45] text-[#141413] sm:text-[2.45rem] sm:leading-[2.85] dark:text-[#F5F2EA]"
+            >
+              {tokenizedVerses.map(({ verse, parsed }) => {
               const lastIdx = parsed.tokens.length - 1;
 
               const renderToken = (tok: (typeof parsed.tokens)[number], tIdx: number) => {
@@ -456,11 +495,12 @@ export function MushafCapsuleStage({
                 </span>
               );
             })}
-          </div>
+            </div>
+          </>
         )}
 
         <p className="mt-10 text-center text-[11px] text-[#6B655B]/75 dark:text-white/35">
-          الرسم العثماني: مجمع الملك فهد لطباعة المصحف الشريف (حفص عن عاصم · الإصدار ١٨)
+          الرسم العثماني: مجمع الملك فهد لطباعة المصحف الشريف (حفص عن عاصم · خطوط QCF V2)
         </p>
       </div>
 

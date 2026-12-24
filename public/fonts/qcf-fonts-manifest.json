@@ -1,0 +1,13 @@
+{
+  "version": "v2_qcf_v1_remote",
+  "tag": "v1.0.0-mushaf-fonts",
+  "totalFonts": 604,
+  "createdAt": "2026-12-24T19:30:00.000Z",
+  "architecture": "remote-first",
+  "cdnUrl": "https://github.com/msayed-io/sakina/releases/download/v1.0.0-mushaf-fonts/qcf-fonts.zip",
+  "expectedBytes": 97806642,
+  "sampleFonts": [
+    "p001.woff2",
+    "p002.woff2"
+  ]
+}

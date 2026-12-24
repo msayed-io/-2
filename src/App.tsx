@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
+  Download,
   ExternalLink,
   Moon,
   Play,
@@ -13,6 +14,7 @@ import { BottomControlCapsule } from './components/BottomControlCapsule';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { HifdhSummaryCard } from './components/HifdhSummaryCard';
 import { MushafCapsuleStage } from './components/MushafCapsuleStage';
+import { MushafFontsDialog } from './components/MushafFontsDialog';
 import { SurahIndexView } from './components/SurahIndexView';
 import { TajweedRulesView } from './components/TajweedRulesView';
 import type { VoiceOrbState } from './components/VoiceOrb';
@@ -35,9 +37,11 @@ import {
   toArabicIndic,
 } from './engine/labelsAr';
 import type { SitePreset } from './engine/types';
+import { useQcfFont, useQcfPackManager } from './hooks/useQcfFont';
 import { useTajweedSession } from './hooks/useTajweedSession';
+import { QCF_TOTAL_PAGES } from './services/QcfFontStorage';
 
-type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings';
+type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'fonts';
 
 export default function App() {
   const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
@@ -54,6 +58,7 @@ export default function App() {
   const [chapters, setChapters] = useState<ChapterMeta[]>([]);
   const [selectedSurah, setSelectedSurah] = useState<number>(1);
   const [selectedAyah, setSelectedAyah] = useState<number>(1);
+  const [explicitPage, setExplicitPage] = useState<number | null>(null);
   const [verses, setVerses] = useState<AyahVerse[]>([]);
   const [versesLoading, setVersesLoading] = useState<boolean>(true);
 
@@ -68,6 +73,7 @@ export default function App() {
 
   const prevListeningRef = useRef<boolean>(false);
   const sdk = useTajweedSession();
+  const qcfPack = useQcfPackManager();
 
   useEffect(() => {
     const root = document.documentElement;
@@ -174,6 +180,24 @@ export default function App() {
   const currentChapter = chapters.find((c) => c.id === selectedSurah) ?? null;
   const activeDisplayAyah = sdk.tracking?.activeAyah ?? selectedAyah;
 
+  const currentMushafPage = useMemo(() => {
+    if (!currentChapter) return 1;
+    const [startPage, endPage] = currentChapter.pages;
+    if (explicitPage !== null && explicitPage >= startPage && explicitPage <= endPage) {
+      return explicitPage;
+    }
+    if (startPage >= endPage) return startPage;
+    const totalAyahs = Math.max(1, currentChapter.versesCount);
+    const pageSpan = endPage - startPage + 1;
+    const offset = Math.min(
+      pageSpan - 1,
+      Math.max(0, Math.floor(((activeDisplayAyah - 1) / totalAyahs) * pageSpan)),
+    );
+    return startPage + offset;
+  }, [activeDisplayAyah, currentChapter, explicitPage]);
+
+  const qcfFont = useQcfFont(currentMushafPage, qcfPack.uiState === 'ready');
+
   const orbState: VoiceOrbState = sdk.listening
     ? 'listen'
     : sdk.evaluating || sdk.status === 'loading'
@@ -223,13 +247,38 @@ export default function App() {
     sdk.clearFeedback();
     resetHifdhSession();
     setHiddenAnchorAyahs(new Set());
+    setExplicitPage(null);
     setSelectedSurah(id);
     setSelectedAyah(1);
     sdk.setManualCursor(1, 0);
     setActiveSheet('none');
   };
 
+  const handleSelectPage = (pageNumber: number) => {
+    const clamped = Math.max(1, Math.min(QCF_TOTAL_PAGES, Math.trunc(pageNumber)));
+    const match = chapters.find((c) => clamped >= c.pages[0] && clamped <= c.pages[1]);
+    if (!match) return;
+    sdk.clearFeedback();
+    resetHifdhSession();
+    setHiddenAnchorAyahs(new Set());
+    const [startPage, endPage] = match.pages;
+    const pageSpan = Math.max(1, endPage - startPage + 1);
+    const approxAyah = Math.max(
+      1,
+      Math.min(
+        match.versesCount,
+        1 + Math.floor(((clamped - startPage) / pageSpan) * match.versesCount),
+      ),
+    );
+    setSelectedSurah(match.id);
+    setSelectedAyah(approxAyah);
+    setExplicitPage(clamped);
+    sdk.setManualCursor(approxAyah, 0);
+    setActiveSheet('none');
+  };
+
   const handleSelectAyah = (ayah: number) => {
+    setExplicitPage(null);
     setSelectedAyah(ayah);
     if (!sdk.listening) {
       sdk.setManualCursor(ayah, 0);
@@ -311,6 +360,28 @@ export default function App() {
         <div className="pointer-events-auto flex items-center gap-2">
           <button
             type="button"
+            onClick={() => setActiveSheet('fonts')}
+            data-testid="open-qcf-fonts-btn"
+            aria-label="إدارة وتنزيل خطوط المصحف"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              qcfPack.uiState === 'ready'
+                ? 'border-[#10B981]/30 bg-[#10B981]/10 text-[#065F46] dark:border-[#34D399]/30 dark:bg-[#10B981]/14 dark:text-[#6EE7B7]'
+                : qcfPack.uiState === 'downloading'
+                  ? 'border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#1E40AF] dark:text-[#93C5FD]'
+                  : 'border-black/10 bg-black/[0.04] text-[#4A463E] hover:bg-black/8 dark:border-white/12 dark:bg-white/[0.06] dark:text-white/80 dark:hover:bg-white/12'
+            }`}
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">
+              {qcfPack.uiState === 'ready'
+                ? 'خطوط المصحف'
+                : qcfPack.uiState === 'downloading'
+                  ? `${Math.round(qcfPack.progress.percent)}%`
+                  : 'تنزيل الخطوط'}
+            </span>
+          </button>
+          <button
+            type="button"
             onClick={() => setDarkMode((prev) => !prev)}
             aria-label={darkMode ? 'تفعيل الوضع النهاري' : 'تفعيل الوضع الليلي'}
             className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 dark:text-white/65 dark:hover:bg-white/10"
@@ -321,9 +392,10 @@ export default function App() {
             type="button"
             onClick={() => setActiveSheet('surahs')}
             aria-label="رقم الصفحة — فتح فهرس السور"
+            data-testid="header-page-badge"
             className="tabular-nums rounded-full border border-black/10 bg-black/[0.04] px-3 py-1 text-xs font-semibold text-[#141413] dark:border-white/12 dark:bg-white/[0.06] dark:text-white/85"
           >
-            {currentChapter ? toArabicIndic(currentChapter.pages[0]) : '—'}
+            {currentChapter ? toArabicIndic(currentMushafPage) : '—'}
           </button>
         </div>
       </header>
@@ -332,6 +404,11 @@ export default function App() {
       <main className="h-full w-full">
         <MushafCapsuleStage
           chapter={currentChapter}
+          mushafPage={currentMushafPage}
+          qcfFontFamily={qcfFont.fontFamily}
+          qcfFontLoaded={qcfFont.isLoaded}
+          qcfFontLoading={qcfFont.isLoading}
+          qcfFontError={qcfFont.error}
           verses={verses}
           versesLoading={versesLoading}
           selectedAyah={selectedAyah}
@@ -350,15 +427,18 @@ export default function App() {
           onToggleAnchorHidden={handleToggleAnchorHidden}
           onSkipToNextAyah={(nextAyah) => {
             sdk.clearFeedback();
+            setExplicitPage(null);
             setSelectedAyah(nextAyah);
             sdk.setManualCursor(nextAyah, 0);
           }}
           onRetryFromWord={(ayah, wordIndex) => {
             sdk.clearFeedback();
+            setExplicitPage(null);
             setSelectedAyah(ayah);
             void sdk.startMic(selectedSurah, ayah, verses, wordIndex);
           }}
           onOpenRules={() => setActiveSheet('rules')}
+          onOpenFontManager={() => setActiveSheet('fonts')}
         />
       </main>
 
@@ -476,9 +556,20 @@ export default function App() {
           <SurahIndexView
             chapters={chapters}
             selectedSurah={selectedSurah}
+            currentPage={currentMushafPage}
             onSelectSurah={handleSelectSurah}
+            onSelectPage={handleSelectPage}
           />
         </SheetOverlay>
+      )}
+
+      {/* Mushaf QCF Fonts Download & Management Dialog */}
+      {activeSheet === 'fonts' && (
+        <MushafFontsDialog
+          manager={qcfPack}
+          onClose={() => setActiveSheet('none')}
+          onEnterReader={() => setActiveSheet('none')}
+        />
       )}
 
       {/* Tajweed Rules Sheet */}
@@ -526,6 +617,29 @@ export default function App() {
                   className="h-4 w-4 accent-[#63b3ff]"
                 />
               </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
+                <div>
+                  <span className="font-semibold">خطوط المصحف الشريف (QCF V2)</span>
+                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                    {qcfPack.uiState === 'ready'
+                      ? `مكتملة (${toArabicIndic(qcfPack.storedCount)} / ${toArabicIndic(QCF_TOTAL_PAGES)} صفحة)`
+                      : qcfPack.uiState === 'downloading'
+                        ? `جارٍ التنزيل (${Math.round(qcfPack.progress.percent)}%)`
+                        : qcfPack.uiState === 'needs_update'
+                          ? 'بحاجة للتحديث للإصدار v2_qcf_v1_remote'
+                          : 'غير منزّلة محلياً بالكامل'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveSheet('fonts')}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/10"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>إدارة الخطوط</span>
+                </button>
+              </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
                 <span>مراجع أحكام التجويد في الكتب</span>

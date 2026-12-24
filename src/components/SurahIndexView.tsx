@@ -6,15 +6,20 @@ import { formatAyahCountAr, toArabicIndic } from '../engine/labelsAr';
 interface SurahIndexViewProps {
   chapters: ChapterMeta[];
   selectedSurah: number;
+  currentPage?: number;
   onSelectSurah: (id: number) => void;
+  onSelectPage?: (page: number) => void;
 }
 
 export function SurahIndexView({
   chapters,
   selectedSurah,
+  currentPage,
   onSelectSurah,
+  onSelectPage,
 }: SurahIndexViewProps) {
   const [query, setQuery] = useState('');
+  const [pageInput, setPageInput] = useState(() => (currentPage ? String(currentPage) : ''));
   const [filter, setFilter] = useState<'all' | 'makkah' | 'madinah'>('all');
 
   const filtered = useMemo(() => {
@@ -30,6 +35,15 @@ export function SurahIndexView({
     });
   }, [chapters, filter, query]);
 
+  const handlePageJump = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSelectPage) return;
+    const parsed = Number.parseInt(pageInput.trim(), 10);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 604) {
+      onSelectPage(parsed);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-4xl px-4 py-6 sm:px-6">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
@@ -38,11 +52,34 @@ export function SurahIndexView({
             فهرس السور
           </h1>
           <p className="mt-1 text-xs text-[#6B655B] dark:text-white/55">
-            ١١٤ سورة بالرسم العثماني (حفص عن عاصم) — اختر السورة للانتقال الفوري.
+            ١١٤ سورة بالرسم العثماني (حفص عن عاصم) — اختر السورة أو رقم الصفحة (١–٦٠٤).
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {onSelectPage && (
+            <form onSubmit={handlePageJump} className="flex items-center gap-1.5">
+              <input
+                type="number"
+                min={1}
+                max={604}
+                value={pageInput}
+                onChange={(e) => setPageInput(e.target.value)}
+                placeholder="صفحة ١–٦٠٤"
+                aria-label="الانتقال إلى رقم الصفحة"
+                data-testid="mushaf-page-jump-input"
+                className="w-28 rounded-full border border-black/10 bg-black/[0.04] px-3 py-2 text-xs text-[#141413] placeholder:text-[#6B655B]/70 dark:border-white/12 dark:bg-white/[0.06] dark:text-[#F5F2EA] dark:placeholder:text-white/40"
+              />
+              <button
+                type="submit"
+                data-testid="mushaf-page-jump-submit"
+                className="rounded-full border border-black/10 bg-black/[0.06] px-3 py-2 text-xs font-semibold text-[#141413] hover:bg-black/10 dark:border-white/12 dark:bg-white/[0.08] dark:text-[#F5F2EA] dark:hover:bg-white/14"
+              >
+                انتقال
+              </button>
+            </form>
+          )}
+
           <div className="relative">
             <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B655B] dark:text-white/45" />
             <input
