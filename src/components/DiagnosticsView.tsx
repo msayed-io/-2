@@ -1,6 +1,6 @@
 import { RefreshCw } from 'lucide-react';
 import type { TajweedDiagnosis } from '@quran-lab/tajweedformer';
-import type { OriginCheckResult } from '../hooks/useTajweedSession';
+import type { OriginCheckResult, SelfCheckReport } from '../hooks/useTajweedSession';
 
 interface DiagnosticsViewProps {
   diagnosis: TajweedDiagnosis | null;
@@ -9,9 +9,14 @@ interface DiagnosticsViewProps {
     id: string;
     version: string;
     defaultContext: string;
+    selectedContext: string;
+    chunkMs: number;
+    availableContexts: string[];
     calibrationSha256: string | null;
     backendName: string;
+    hasConfHead: boolean;
   } | null;
+  selfCheck: SelfCheckReport | null;
   onRefresh: () => void;
 }
 
@@ -19,6 +24,7 @@ export function DiagnosticsView({
   diagnosis,
   originCheck,
   modelInfo,
+  selfCheck,
   onRefresh,
 }: DiagnosticsViewProps) {
   return (
@@ -65,15 +71,46 @@ export function DiagnosticsView({
                 : modelInfo?.version ?? '—'
             }
           />
-          <Row label="سياق الاستدلال" value={diagnosis?.context ?? modelInfo?.defaultContext ?? '—'} mono />
+          <Row
+            label="سياق الاستدلال النشط"
+            value={
+              modelInfo
+                ? `${modelInfo.selectedContext} (${modelInfo.chunkMs} ms)`
+                : diagnosis?.context ?? '—'
+            }
+            mono
+          />
+          <Row
+            label="رأس الثقة الصوتي (conf)"
+            value={modelInfo ? (modelInfo.hasConfHead ? 'مفعّل' : 'غير متوفر') : '—'}
+          />
+          <Row
+            label="بصمة المعايرة (calibration)"
+            value={modelInfo?.calibrationSha256 ? `${modelInfo.calibrationSha256.slice(0, 16)}…` : 'غير متوفرة'}
+            mono={Boolean(modelInfo?.calibrationSha256)}
+          />
           <Row label="المحرك (Backend)" value={diagnosis?.backend?.name ?? modelInfo?.backendName ?? '—'} mono />
           <Row label="حالة الميكروفون" value={diagnosis?.microphone ?? '—'} mono />
-          <Row label="آخر رمز خطأ" value={diagnosis?.lastError ?? 'لا يوجد'} mono />
+          <Row label="الحزم المتساقطة (Dropped)" value={String(diagnosis?.droppedChunks ?? 0)} mono />
+          <Row
+            label="آخر رمز خطأ"
+            value={diagnosis?.lastError ?? 'لا يوجد'}
+            mono={Boolean(diagnosis?.lastError)}
+          />
+          {selfCheck && (
+            <Row
+              label="الفحص الذاتي الصامت"
+              value={
+                selfCheck.passed
+                  ? `ناجح · ${selfCheck.clipName} · أول دفعة ${selfCheck.firstChunkLatencyMs ?? '—'} ms`
+                  : `تنبيه · ${selfCheck.clipName}`
+              }
+            />
+          )}
           {originCheck && (
             <Row
               label="فحص النطاق (Origin)"
               value={`${originCheck.origin ?? '—'} · ${originCheck.why ?? '—'}`}
-              mono
             />
           )}
         </dl>

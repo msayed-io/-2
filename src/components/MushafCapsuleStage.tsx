@@ -305,7 +305,7 @@ export function MushafCapsuleStage({
         ) : (
           <div
             dir="rtl"
-            className="font-uthmani text-center text-[1.85rem] leading-[2.85] text-[#141413] sm:text-[2.45rem] sm:leading-[2.85] dark:text-[#F5F2EA]"
+            className="font-uthmani text-center text-[1.68rem] leading-[2.45] text-[#141413] sm:text-[2.45rem] sm:leading-[2.85] dark:text-[#F5F2EA]"
           >
             {tokenizedVerses.map(({ verse, parsed }) => {
               const lastIdx = parsed.tokens.length - 1;
@@ -325,17 +325,20 @@ export function MushafCapsuleStage({
                 const wKey = `${verse.ayah}:${tok.wordIndex}`;
                 const fb = wordFeedbackByKey[wKey];
                 const liveStatus: LiveWordMatchStatus | undefined = liveCommitted[wKey];
-                const isSkippedLive = listening && skippedSet.has(wKey);
 
-                // Authoritative post-take calibrated status takes priority; falls back to live settled status while reciting
+                // Zero False Positives rule: during streaming, only show calm 'matched' tracking
+                // for post-word-settled words; yellow/red judgements come strictly from post-take
+                // calibrated evaluation (`fb.status`).
                 const effectiveStatus: LiveWordMatchStatus | undefined = fb
                   ? fb.status
-                  : liveStatus ?? (isSkippedLive ? 'missed' : undefined);
+                  : liveStatus === 'matched'
+                    ? 'matched'
+                    : undefined;
 
                 const isFirstWordAnchor = tok.wordIndex === 0;
                 const isHinted = hintedKeys.has(wKey);
                 const isRevealedByRecite =
-                  revealedKeys.has(wKey) || Boolean(liveStatus) || Boolean(fb);
+                  revealedKeys.has(wKey) || Boolean(liveStatus) || Boolean(fb) || (listening && skippedSet.has(wKey));
                 const isMasked =
                   hifdhMode &&
                   !isRevealedByRecite &&

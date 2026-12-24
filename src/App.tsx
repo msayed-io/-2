@@ -362,13 +362,15 @@ export default function App() {
         />
       </main>
 
-      {/* Transient Compact Status Pills (top-center so Mushaf text & bottom capsule remain clean) */}
-      <div className="pointer-events-none fixed inset-x-4 top-3.5 z-30 flex flex-col items-center gap-2">
+      {/* Transient Compact Status Pills (below header on mobile so Surah title never overlaps) */}
+      <div className="pointer-events-none fixed inset-x-4 top-[68px] z-30 flex flex-col items-center gap-2 sm:top-3.5">
         {sdk.status === 'loading' && (
-          <div className="pointer-events-auto flex w-full max-w-xs items-center justify-between gap-3 rounded-full border border-black/10 bg-[#FAF7F2] px-4 py-1.5 text-[11px] text-[#4A463E] shadow-lg dark:border-white/14 dark:bg-[#141416] dark:text-white/80">
+          <div className="pointer-events-auto flex w-auto max-w-xs items-center justify-between gap-3 rounded-full border border-black/10 bg-[#FAF7F2]/95 px-4 py-1.5 text-[11px] text-[#4A463E] shadow-lg backdrop-blur-sm dark:border-white/14 dark:bg-[#141416]/95 dark:text-white/85">
             <span className="truncate">{sdk.loadingLabel}</span>
             {progressPct !== null && (
-              <span className="tabular-nums shrink-0 font-semibold">{toArabicIndic(progressPct)}٪</span>
+              <span dir="ltr" className="tabular-nums shrink-0 font-semibold">
+                {progressPct}%
+              </span>
             )}
           </div>
         )}
@@ -439,6 +441,8 @@ export default function App() {
       {/* Sleek Matte Bottom Control Capsule (Exact VoiceOrb + Icon-only Eye/EyeOff Hifdh toggle) */}
       <BottomControlCapsule
         orbState={orbState}
+        readinessPhase={sdk.readinessPhase}
+        readinessLabelAr={sdk.readinessLabelAr}
         activeSource={sdk.activeSource}
         audioEnergyRef={sdk.audioEnergyRef}
         disabled={sdk.status === 'loading'}
@@ -501,7 +505,7 @@ export default function App() {
                   aria-label="مستوى الدقة"
                   value={sdk.preset}
                   onChange={(e) => sdk.setPreset(e.target.value as SitePreset)}
-                  className="rounded-full border border-black/12 bg-white px-3.5 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
+                  className="cursor-pointer rounded-full border border-black/12 bg-white px-4 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
                 >
                   {(['strict', 'balanced', 'sensitive', 'very_sensitive'] as SitePreset[]).map(
                     (p) => (
@@ -574,6 +578,7 @@ export default function App() {
               diagnosis={sdk.diagnosis}
               originCheck={sdk.originCheck}
               modelInfo={sdk.modelInfo}
+              selfCheck={sdk.selfCheck}
               onRefresh={() => void sdk.refreshDiagnosis()}
             />
           </div>

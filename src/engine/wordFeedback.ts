@@ -74,9 +74,20 @@ export function summarizeAyahFeedback(params: {
     madd: string;
     qalqalah: string;
     gemination: string;
+    word?: string;
   };
+  /** When false (user stopped mid-ayah), trailing unrecited words are left unflagged. */
+  isCompleteAyah?: boolean;
 }): AyahFeedbackSummary {
-  const { ayah, refWordCount, displayWordCount, result, preset, calibrationStatus } = params;
+  const {
+    ayah,
+    refWordCount,
+    displayWordCount,
+    result,
+    preset,
+    calibrationStatus,
+    isCompleteAyah = true,
+  } = params;
   const maddPreset = mapSitePresetToMaddPreset(preset);
   const wordPreset = mapSitePresetToWordPreset(preset);
 
@@ -200,18 +211,37 @@ export function summarizeAyahFeedback(params: {
     }
   }
 
-  // 6. Check words with zero aligned frames on Viterbi timing
+  // 6. Check words with zero aligned frames on Viterbi timing.
+  // Skip completely on silent takes (zero aligned words), and only flag trailing
+  // zero-frame words when the reciter actually finished the ayah (avoids false reds
+  // when stopping mid-ayah or pausing to breathe).
+  let lastAlignedRefWord = -1;
+  let alignedWordCount = 0;
   for (let rw = 0; rw < refWordCount; rw++) {
-    const frames = framesByRefWord.get(rw) ?? 0;
-    const dispIdx = mapRefWordToDisplayWordIndex(rw, refWordCount, displayWordCount);
-    if (frames === 0 && !severityByDisplayWord.has(dispIdx)) {
-      totalMistakes++;
-      pushNote(rw, 'missed', {
-        kind: 'omitted',
-        titleAr: 'لم يُسمع نطق الكلمة بوضوح',
-        detailAr: 'لم ترتبط إطارات صوتية واضحة بهذه الكلمة في التسجيل؛ يمكنك تخطيها أو إعادة قراءة الآية.',
-        unverified: false,
-      });
+    if ((framesByRefWord.get(rw) ?? 0) > 0) {
+      lastAlignedRefWord = rw;
+      alignedWordCount++;
+    }
+  }
+
+  const trailingUnrecited = new Set<number>();
+  if (alignedWordCount > 0) {
+    for (let rw = 0; rw < refWordCount; rw++) {
+      const frames = framesByRefWord.get(rw) ?? 0;
+      const dispIdx = mapRefWordToDisplayWordIndex(rw, refWordCount, displayWordCount);
+      if (frames === 0 && !severityByDisplayWord.has(dispIdx)) {
+        if (!isCompleteAyah && rw > lastAlignedRefWord) {
+          trailingUnrecited.add(dispIdx);
+          continue;
+        }
+        totalMistakes++;
+        pushNote(rw, 'missed', {
+          kind: 'omitted',
+          titleAr: 'لم يُسمع نطق الكلمة بوضوح',
+          detailAr: 'لم ترتبط إطارات صوتية واضحة بهذه الكلمة في التسجيل؛ يمكنك تخطيها أو إعادة قراءة الآية.',
+          unverified: false,
+        });
+      }
     }
   }
 
@@ -221,6 +251,9 @@ export function summarizeAyahFeedback(params: {
   let missedCount = 0;
 
   for (let d = 0; d < displayWordCount; d++) {
+    if (alignedWordCount === 0 || trailingUnrecited.has(d)) {
+      continue;
+    }
     const status = severityByDisplayWord.get(d) ?? 'matched';
     const notes = notesByDisplayWord.get(d) ?? [];
     const wordKey = `${ayah}:${d}`;
@@ -297,8 +330,8 @@ export function extractEngineHeadsWindow(
     };
   }
 
-  const paddedStart = Math.max(0, windowMs.startMs - 120);
-  const paddedEnd = windowMs.endMs + 160;
+  const paddedStart = Math.max(0, windowMs.startMs - 160);
+  const paddedEnd = windowMs.endMs + 200;
   return {
     log_probs: sliceTensorByMs(lp, paddedStart, paddedEnd),
     inter1_log_probs: sliceTensorByMs(i1, paddedStart, paddedEnd),

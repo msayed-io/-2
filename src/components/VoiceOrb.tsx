@@ -5,6 +5,7 @@ export type VoiceOrbState = 'idle' | 'listen' | 'think';
 
 interface VoiceOrbProps {
   state: VoiceOrbState;
+  readinessLabelAr?: string;
   activeSource?: 'mic' | 'clip' | null;
   audioEnergyRef?: MutableRefObject<number>;
   disabled?: boolean;
@@ -12,9 +13,9 @@ interface VoiceOrbProps {
 }
 
 const LABELS: Record<VoiceOrbState, string> = {
-  idle: 'ابدأ التلاوة',
-  listen: 'إيقاف التلاوة',
-  think: 'جارٍ التحليل',
+  idle: 'جاهز — اضغط لبدء التلاوة',
+  listen: 'يستمع — اضغط للإيقاف',
+  think: 'يعالج التلاوة',
 };
 
 /**
@@ -26,6 +27,7 @@ const LABELS: Record<VoiceOrbState, string> = {
  */
 export function VoiceOrb({
   state,
+  readinessLabelAr,
   activeSource,
   audioEnergyRef,
   disabled,
@@ -195,6 +197,13 @@ export function VoiceOrb({
     };
   }, [audioEnergyRef, state]);
 
+  const effectiveAria =
+    readinessLabelAr && state !== 'idle'
+      ? `${readinessLabelAr}${state === 'listen' ? ' — اضغط للإيقاف' : ''}`
+      : readinessLabelAr
+        ? `${readinessLabelAr} — اضغط لبدء التلاوة`
+        : LABELS[state];
+
   return (
     <button
       ref={buttonRef}
@@ -204,7 +213,7 @@ export function VoiceOrb({
       data-state={state}
       disabled={disabled}
       onClick={onClick}
-      aria-label={LABELS[state]}
+      aria-label={effectiveAria}
       className="voice-orb disabled:cursor-wait disabled:opacity-70"
     >
       <span className="voice-orb-aurora" aria-hidden="true">
@@ -219,6 +228,18 @@ export function VoiceOrb({
       <span className="voice-orb-mic" aria-hidden="true">
         <Mic className="h-[17px] w-[17px]" strokeWidth={2.1} />
       </span>
+
+      {(state === 'listen' || state === 'think') && (
+        <span
+          dir="rtl"
+          data-testid="voice-orb-status-label"
+          className={`pointer-events-none relative z-10 inline-flex items-center justify-center rounded-full px-2.5 py-0.5 select-none whitespace-nowrap text-[11px] font-bold leading-none bg-[#FAF7F2]/88 text-[#141413] dark:bg-[#0B0C0E]/78 dark:text-[#F5F2EA] ${
+            state === 'listen' ? 'ml-9 mr-2' : ''
+          }`}
+        >
+          {readinessLabelAr ?? (state === 'listen' ? 'يستمع' : 'يعالج')}
+        </span>
+      )}
 
       <span className="voice-orb-stop" aria-hidden="true" />
     </button>

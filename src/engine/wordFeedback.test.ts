@@ -97,3 +97,53 @@ test('summarizeAyahFeedback classifies warning, gemination warning, and missed w
   assert.equal(summary.words['1:2'].notes[0].kind, 'omitted');
   assert.equal(summary.outcome.correct, false);
 });
+
+test('summarizeAyahFeedback ignores trailing unrecited words when isCompleteAyah is false', () => {
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: makeBaseResult(),
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { vowel_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    isCompleteAyah: false,
+  });
+
+  assert.equal(summary.words['1:0'].status, 'warning');
+  assert.equal(summary.words['1:1'].status, 'warning');
+  assert.equal(summary.words['1:2'], undefined);
+  assert.equal(summary.missedCount, 0);
+});
+
+test('summarizeAyahFeedback produces zero false flags on a completely silent take', () => {
+  const silent = makeBaseResult();
+  silent.sites = [];
+  silent.madd.items = [];
+  silent.gemination = [];
+  silent.qalqalah = [];
+  silent.spans = silent.path.map((_, i) => [i, -1, -1]);
+
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: silent,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { vowel_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+  });
+
+  assert.equal(Object.keys(summary.words).length, 0);
+  assert.equal(summary.missedCount, 0);
+  assert.equal(summary.warningCount, 0);
+  assert.equal(summary.outcome.correct, true);
+});
