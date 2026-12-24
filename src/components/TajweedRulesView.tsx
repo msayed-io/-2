@@ -5,7 +5,7 @@ import {
   resolveVerifiedCitation,
   type CitationRecord,
   type RulingRecord,
-} from '../engine/rulings';
+} from '../utils/rulings';
 
 export function TajweedRulesView() {
   const [rulings, setRulings] = useState<RulingRecord[]>([]);

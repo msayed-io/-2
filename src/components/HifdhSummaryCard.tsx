@@ -1,6 +1,6 @@
 import { RotateCcw, X } from 'lucide-react';
-import { toArabicIndic } from '../engine/labelsAr';
-import type { HifdhSessionSummary } from '../engine/hifdh';
+import { toArabicIndic } from '../utils/arabicLabels';
+import type { HifdhSessionSummary } from '../utils/hifdh';
 
 interface HifdhSummaryCardProps {
   summary: HifdhSessionSummary;

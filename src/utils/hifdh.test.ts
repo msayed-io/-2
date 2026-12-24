@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { WordStatus } from '../engine';
 import {
   buildHifdhSummary,
   findNextHiddenWordKey,
@@ -66,22 +67,30 @@ test('findNextHiddenWordKey skips anchor word unless hidden and skips revealed/h
   assert.equal(key2, '1:0');
 });
 
-test('buildHifdhSummary calculates accuracy, hints, and review items cleanly', () => {
+test('buildHifdhSummary calculates accuracy, hints, and WordStatus review items cleanly', () => {
   const summary = buildHifdhSummary({
     verses: SAMPLE_VERSES,
     visitedAyahs: [1],
     revealedKeys: new Set(['1:0', '1:1', '1:3']),
     hintedKeys: new Set(['1:2']),
-    wordFeedbackByKey: {
-      '1:0': { wordKey: '1:0', ayah: 1, displayWordIndex: 0, status: 'matched', notes: [] },
-      '1:1': { wordKey: '1:1', ayah: 1, displayWordIndex: 1, status: 'matched', notes: [] },
-      '1:2': { wordKey: '1:2', ayah: 1, displayWordIndex: 2, status: 'matched', notes: [] },
+    evaluationsByKey: {
+      '1:0': { surah: 1, ayah: 1, wordIndex: 0, status: WordStatus.Green, errors: [] },
+      '1:1': { surah: 1, ayah: 1, wordIndex: 1, status: WordStatus.Neutral, errors: [] },
+      '1:2': { surah: 1, ayah: 1, wordIndex: 2, status: WordStatus.Green, errors: [] },
       '1:3': {
-        wordKey: '1:3',
+        surah: 1,
         ayah: 1,
-        displayWordIndex: 3,
-        status: 'warning',
-        notes: [{ kind: 'tajweed', titleAr: 'مقدار المد', detailAr: '...', unverified: false }],
+        wordIndex: 3,
+        status: WordStatus.Yellow,
+        errors: [
+          {
+            errorType: 'tajweed',
+            durationStatus: 'underheld',
+            expectedPh: [34],
+            predictedPh: [31],
+            expectedRule: { ruleId: 5, nameAr: 'مدّ عارض للسكون', nameEn: 'Aarid', goldenLen: 2 },
+          },
+        ],
       },
     },
   });
@@ -94,4 +103,5 @@ test('buildHifdhSummary calculates accuracy, hints, and review items cleanly', (
   assert.equal(summary.reviewItems.length, 2);
   assert.equal(summary.reviewItems[0].reason, 'hint');
   assert.equal(summary.reviewItems[1].reason, 'warning');
+  assert.match(summary.reviewItems[1].detailAr ?? '', /مدّ عارض/);
 });
