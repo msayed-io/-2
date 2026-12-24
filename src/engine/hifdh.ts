@@ -1,12 +1,11 @@
 /**
  * Pure helper utilities for Interactive Hifdh / Memorization Mode.
- * Driven directly by WordEvaluation & WordStatus from src/engine.
+ * Computes pause prompt visibility and builds concise post-session summary metrics.
  */
 
 import type { AyahVerse } from '../data/quranLoader';
-import { WordStatus, type WordEvaluation } from '../engine';
-import { formatReciterErrorAr } from './arabicLabels';
-import { tokenizeUthmaniAyah } from './uthmaniText';
+import { tokenizeUthmaniAyah } from './liveAligner';
+import type { WordFeedbackItem } from './wordFeedback';
 
 export interface HifdhReviewItem {
   wordKey: string;
@@ -82,9 +81,9 @@ export function buildHifdhSummary(params: {
   visitedAyahs: number[];
   revealedKeys: ReadonlySet<string>;
   hintedKeys: ReadonlySet<string>;
-  evaluationsByKey: Record<string, WordEvaluation>;
+  wordFeedbackByKey: Record<string, WordFeedbackItem>;
 }): HifdhSessionSummary {
-  const { verses, visitedAyahs, revealedKeys, hintedKeys, evaluationsByKey } = params;
+  const { verses, visitedAyahs, revealedKeys, hintedKeys, wordFeedbackByKey } = params;
 
   const wordTextMap = new Map<string, string>();
   const touchedAyahs = new Set<number>(visitedAyahs);
@@ -97,7 +96,7 @@ export function buildHifdhSummary(params: {
     const ayahNum = Number(key.split(':')[0]);
     if (Number.isFinite(ayahNum)) touchedAyahs.add(ayahNum);
   }
-  for (const key of Object.keys(evaluationsByKey)) {
+  for (const key of Object.keys(wordFeedbackByKey)) {
     const ayahNum = Number(key.split(':')[0]);
     if (Number.isFinite(ayahNum)) touchedAyahs.add(ayahNum);
   }
@@ -115,7 +114,7 @@ export function buildHifdhSummary(params: {
   const allEvaluatedKeys = new Set<string>([
     ...revealedKeys,
     ...hintedKeys,
-    ...Object.keys(evaluationsByKey),
+    ...Object.keys(wordFeedbackByKey),
   ]);
 
   let hintsCount = 0;
@@ -135,7 +134,7 @@ export function buildHifdhSummary(params: {
     const ayah = Number(ayahStr);
     const wordIndex = Number(wordStr);
     const text = wordTextMap.get(key) ?? '';
-    const ev = evaluationsByKey[key];
+    const fb = wordFeedbackByKey[key];
     const isHinted = hintedKeys.has(key);
 
     if (isHinted) {
@@ -148,28 +147,26 @@ export function buildHifdhSummary(params: {
         reason: 'hint',
         detailAr: 'كُشفت عبر تلميح يدوي',
       });
-    } else if (ev?.status === WordStatus.Red) {
+    } else if (fb?.status === 'missed') {
       missedCount++;
-      const firstErr = ev.errors[0] ? formatReciterErrorAr(ev.errors[0]).titleAr : undefined;
       reviewItems.push({
         wordKey: key,
         ayah,
         wordIndex,
         text,
         reason: 'missed',
-        detailAr: firstErr ?? 'موضع للمراجعة أو التخطي',
+        detailAr: fb.notes[0]?.titleAr ?? 'موضع للمراجعة أو التخطي',
       });
-    } else if (ev?.status === WordStatus.Yellow) {
+    } else if (fb?.status === 'warning') {
       warningsCount++;
       recalledWithoutHint++;
-      const firstErr = ev.errors[0] ? formatReciterErrorAr(ev.errors[0]).titleAr : undefined;
       reviewItems.push({
         wordKey: key,
         ayah,
         wordIndex,
         text,
         reason: 'warning',
-        detailAr: firstErr ?? 'تنبيه تجويد أو تشكيل',
+        detailAr: fb.notes[0]?.titleAr ?? 'تنبيه تجويد أو تشكيل',
       });
     } else {
       recalledWithoutHint++;

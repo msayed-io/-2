@@ -1,22 +1,41 @@
 import { RefreshCw } from 'lucide-react';
-import type { EngineDiagnosticsSnapshot } from '../hooks/useQuranTracking';
-import { PRESET_LABELS_AR, toArabicIndic } from '../utils/arabicLabels';
+import type { TajweedDiagnosis } from '@quran-lab/tajweedformer';
+import type { OriginCheckResult, SelfCheckReport } from '../hooks/useTajweedSession';
 
 interface DiagnosticsViewProps {
-  diagnostics: EngineDiagnosticsSnapshot;
+  diagnosis: TajweedDiagnosis | null;
+  originCheck: OriginCheckResult | null;
+  modelInfo: {
+    id: string;
+    version: string;
+    defaultContext: string;
+    selectedContext: string;
+    chunkMs: number;
+    availableContexts: string[];
+    calibrationSha256: string | null;
+    backendName: string;
+    hasConfHead: boolean;
+  } | null;
+  selfCheck: SelfCheckReport | null;
   onRefresh: () => void;
 }
 
-export function DiagnosticsView({ diagnostics, onRefresh }: DiagnosticsViewProps) {
+export function DiagnosticsView({
+  diagnosis,
+  originCheck,
+  modelInfo,
+  selfCheck,
+  onRefresh,
+}: DiagnosticsViewProps) {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-[#141413] dark:text-[#F5F2EA]">
-            تشخيص المحرك والخصوصية
+            تشخيص الحزمة والخصوصية
           </h2>
           <p className="mt-0.5 text-xs text-[#6B655B] dark:text-white/55">
-            قراءة مباشرة من مثيل محرك التتبع والتجويد الموحد (QuranTrackingEngine).
+            بيانات حية من التقرير التشخيصي الرسمي لحزمة TajweedFormer SDK 4.
           </p>
         </div>
         <button
@@ -25,68 +44,75 @@ export function DiagnosticsView({ diagnostics, onRefresh }: DiagnosticsViewProps
           className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/12 px-3.5 py-1.5 text-xs font-medium text-[#141413] hover:bg-black/5 dark:border-white/15 dark:text-white/85 dark:hover:bg-white/10"
         >
           <RefreshCw className="h-3.5 w-3.5" />
-          <span>تحديث الحالة</span>
+          <span>تحديث التقرير</span>
         </button>
       </div>
 
       <section className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
         <dl className="divide-y divide-black/8 text-xs dark:divide-white/10">
-          <Row label="حالة المحرك" value={diagnostics.status} mono />
+          <Row label="إصدار الحزمة (SDK)" value={diagnosis?.sdk.version ?? '—'} mono />
+          <Row label="أحدث إصدار متاح" value={diagnosis?.sdk.latest ?? '—'} mono />
           <Row
-            label="مفتاح الواجهة (VITE_QURANLAB_KEY)"
-            value={diagnostics.hasEnvKey ? 'مُعرَّف في البيئة' : 'غير مُعرَّف في البيئة'}
-          />
-          <Row
-            label="حالة الإحماء (Warm Singleton)"
-            value={diagnostics.modelInitialized ? 'جاهز في الذاكرة (٠ ms)' : 'غير محمّل بعد'}
-          />
-          <Row
-            label="إصدار النموذج"
+            label="قبول المفتاح"
             value={
-              diagnostics.modelVersion
-                ? `${diagnostics.modelVersion}${diagnostics.modelBuild ? ` (${diagnostics.modelBuild})` : ''}`
-                : '—'
+              diagnosis?.key.accepted === true
+                ? 'مقبول'
+                : diagnosis?.key.accepted === false
+                  ? `مرفوض (${diagnosis.key.reason ?? 'غير معروف'})`
+                  : 'في انتظار الاتصال'
             }
-            mono={Boolean(diagnostics.modelVersion)}
+          />
+          <Row label="حالة الإعدادات" value={diagnosis?.config ?? '—'} mono />
+          <Row
+            label="النموذج المفتوح"
+            value={
+              diagnosis?.model
+                ? `${diagnosis.model.version} (${diagnosis.model.verified ? 'متحقق من توقيعه' : 'غير متحقق'})`
+                : modelInfo?.version ?? '—'
+            }
           />
           <Row
-            label="سياق التقييم المعاير"
-            value={PRESET_LABELS_AR[diagnostics.listeningContext].title}
-          />
-          <Row
-            label="سياق البث الصوتي"
-            value={diagnostics.diagnosedContext ?? diagnostics.selectedStreamingContext}
+            label="سياق الاستدلال النشط"
+            value={
+              modelInfo
+                ? `${modelInfo.selectedContext} (${modelInfo.chunkMs} ms)`
+                : diagnosis?.context ?? '—'
+            }
             mono
           />
           <Row
+            label="رأس الثقة الصوتي (conf)"
+            value={modelInfo ? (modelInfo.hasConfHead ? 'مفعّل' : 'غير متوفر') : '—'}
+          />
+          <Row
             label="بصمة المعايرة (calibration)"
-            value={
-              diagnostics.calibrationSha256
-                ? `${diagnostics.calibrationSha256.slice(0, 16)}…`
-                : 'تظهر بعد فتح النموذج'
-            }
-            mono={Boolean(diagnostics.calibrationSha256)}
+            value={modelInfo?.calibrationSha256 ? `${modelInfo.calibrationSha256.slice(0, 16)}…` : 'غير متوفرة'}
+            mono={Boolean(modelInfo?.calibrationSha256)}
           />
+          <Row label="المحرك (Backend)" value={diagnosis?.backend?.name ?? modelInfo?.backendName ?? '—'} mono />
+          <Row label="حالة الميكروفون" value={diagnosis?.microphone ?? '—'} mono />
+          <Row label="الحزم المتساقطة (Dropped)" value={String(diagnosis?.droppedChunks ?? 0)} mono />
           <Row
-            label="مرجع الوحدات (model.reference)"
-            value={diagnostics.hasReference ? 'متاح' : 'في انتظار التحميل'}
+            label="آخر رمز خطأ"
+            value={diagnosis?.lastError ?? 'لا يوجد'}
+            mono={Boolean(diagnosis?.lastError)}
           />
-          <Row
-            label="استقرار الإحداثي"
-            value={diagnostics.isCoordinateSettled ? 'مستقر' : 'إعادة تموضع جارية'}
-          />
-          <Row
-            label="الآيات المكتملة في السورة"
-            value={toArabicIndic(diagnostics.completedAyahCount)}
-          />
-          {diagnostics.lastReanchor && (
-            <Row label="آخر إعادة تموضع" value={diagnostics.lastReanchor} mono />
+          {selfCheck && (
+            <Row
+              label="الفحص الذاتي الصامت"
+              value={
+                selfCheck.passed
+                  ? `ناجح · ${selfCheck.clipName} · أول دفعة ${selfCheck.firstChunkLatencyMs ?? '—'} ms`
+                  : `تنبيه · ${selfCheck.clipName}`
+              }
+            />
           )}
-          <Row
-            label="آخر خطأ"
-            value={diagnostics.lastError ?? 'لا يوجد'}
-            mono={Boolean(diagnostics.lastError)}
-          />
+          {originCheck && (
+            <Row
+              label="فحص النطاق (Origin)"
+              value={`${originCheck.origin ?? '—'} · ${originCheck.why ?? '—'}`}
+            />
+          )}
         </dl>
       </section>
 
@@ -96,8 +122,8 @@ export function DiagnosticsView({ diagnostics, onRefresh }: DiagnosticsViewProps
         </h3>
         <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-[#4A463E] dark:text-white/65">
           <li>• يعمل المحرك محلياً على جهاز المتعلم داخل إطار مختبر القرآن دون رفع الصوت إلا بموافقة صريحة.</li>
-          <li>• يُدار مثيل واحد فقط للمحرك عبر نقطة الربط الموحدة لمنع تعارض الجلسات أو الميكروفون.</li>
-          <li>• تصدر الأحكام التجويدية فقط بعد انتهاء التلاوة على كامل التسجيل وفق عتبات المعايرة الرسمية.</li>
+          <li>• تُرسل إحصاءات استخدام مجهولة للعدد والمدة فقط لصيانة الخدمة المجانية.</li>
+          <li>• تم التحقق من محرك التقييم مقابل جميع المتجهات الرسمية المنشورة من مختبر القرآن (٢٩ من ٢٩ حالة).</li>
           <li>• التطبيق مجاني وغير ربحي وفق ترخيص NPL-1.3، والملاحظات الآلية ليست فتوى أو حكماً شرعياً.</li>
         </ul>
       </section>

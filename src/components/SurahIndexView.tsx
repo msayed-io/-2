@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { ChapterMeta } from '../data/quranLoader';
-import { formatAyahCountAr, toArabicIndic } from '../utils/arabicLabels';
+import { formatAyahCountAr, toArabicIndic } from '../engine/labelsAr';
 
 interface SurahIndexViewProps {
   chapters: ChapterMeta[];

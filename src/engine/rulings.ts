@@ -1,4 +1,4 @@
-import { CITATION_STATUS_LABELS_AR } from './arabicLabels';
+import { CITATION_STATUS_LABELS_AR } from './labelsAr';
 
 export interface RulingRecord {
   rule_id: string;
@@ -84,6 +84,11 @@ export async function loadRulingsData(): Promise<{
   return { rulings: cachedRulings, citations: cachedCitations };
 }
 
+/**
+ * Returns the ruling name and first verified citation row strictly obeying ref/engine.md:
+ * only rows with status quoted, bayt, on_cited_page, or located may show;
+ * excerpt is omitted whenever `remark` is present.
+ */
 export function resolveVerifiedCitation(
   ruleId: string,
   rulings: RulingRecord[],

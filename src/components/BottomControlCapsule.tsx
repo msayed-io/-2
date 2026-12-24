@@ -1,6 +1,6 @@
 import type { MutableRefObject } from 'react';
 import { BookOpen, ChevronLeft, ChevronRight, Eye, EyeOff, SlidersHorizontal } from 'lucide-react';
-import type { EngineReadinessPhase } from '../utils/arabicLabels';
+import type { EngineReadinessPhase } from '../engine/sessionConfig';
 import { VoiceOrb, type VoiceOrbState } from './VoiceOrb';
 
 interface BottomControlCapsuleProps {

@@ -1,0 +1,149 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { summarizeAyahFeedback } from './wordFeedback';
+import type { EngineResult } from './types';
+
+function makeBaseResult(): EngineResult {
+  return {
+    path: [4, 31, 14, 24, 32, 2, 23, 23, 34, 26, 32, 12, 31, 8, 24, 34, 25, 32],
+    path_word: [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2],
+    spans: [
+      [0, 1, 3],
+      [1, 3, 5],
+      [2, 5, 7],
+      [3, 7, 9],
+      [4, 9, 11],
+      [5, 12, 14],
+      [6, 14, 16],
+      [7, 16, 18],
+      [8, 18, 22],
+      [9, 22, 24],
+      [10, 24, 26],
+      // word 2 has zero frames in this simulated take!
+      [11, -1, -1],
+      [12, -1, -1],
+      [13, -1, -1],
+      [14, -1, -1],
+      [15, -1, -1],
+      [16, -1, -1],
+      [17, -1, -1],
+    ],
+    sites: [
+      {
+        i: 0,
+        window: [4, 31],
+        word: 0,
+        classes: {
+          vowel_sub: {
+            alternative: [4, 32],
+            llr_log_probs: 4.5,
+            llr_inter1: 4.1,
+            fused: 4.3,
+            label: 'sub1:i',
+          },
+        },
+        flagged: {
+          strict: { classes: ['vowel_sub'], site_class: 'vowel_sub' },
+          balanced: { classes: ['vowel_sub'], site_class: 'vowel_sub' },
+        },
+      },
+    ],
+    madd: {
+      short_vowel_median_frames: 2,
+      items: [
+        {
+          i: 8,
+          class: 'fixed2',
+          scoring: [2],
+          aared_at_stop: false,
+          ratio: 1.5,
+          count: { strict: 2, balanced: 2 },
+          flagged: { strict: false, balanced: false },
+        },
+      ],
+    },
+    qalqalah: [],
+    gemination: [
+      {
+        i: 6, // word 1
+        p_held: 0.12,
+        flagged: { strict: true, balanced: true },
+      },
+    ],
+    must_flag: { strict: [[0, 'vowel_sub']], balanced: [[0, 'vowel_sub']] },
+  };
+}
+
+test('summarizeAyahFeedback classifies warning, gemination warning, and missed word correctly', () => {
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: makeBaseResult(),
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { vowel_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+  });
+
+  assert.equal(summary.words['1:0'].status, 'warning');
+  assert.equal(summary.words['1:0'].notes[0].kind, 'harakat');
+  assert.equal(summary.words['1:1'].status, 'warning');
+  assert.equal(summary.words['1:1'].notes[0].ruleCategory, 'shadda');
+  assert.equal(summary.words['1:2'].status, 'missed');
+  assert.equal(summary.words['1:2'].notes[0].kind, 'omitted');
+  assert.equal(summary.outcome.correct, false);
+});
+
+test('summarizeAyahFeedback ignores trailing unrecited words when isCompleteAyah is false', () => {
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: makeBaseResult(),
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { vowel_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    isCompleteAyah: false,
+  });
+
+  assert.equal(summary.words['1:0'].status, 'warning');
+  assert.equal(summary.words['1:1'].status, 'warning');
+  assert.equal(summary.words['1:2'], undefined);
+  assert.equal(summary.missedCount, 0);
+});
+
+test('summarizeAyahFeedback produces zero false flags on a completely silent take', () => {
+  const silent = makeBaseResult();
+  silent.sites = [];
+  silent.madd.items = [];
+  silent.gemination = [];
+  silent.qalqalah = [];
+  silent.spans = silent.path.map((_, i) => [i, -1, -1]);
+
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: silent,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { vowel_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+  });
+
+  assert.equal(Object.keys(summary.words).length, 0);
+  assert.equal(summary.missedCount, 0);
+  assert.equal(summary.warningCount, 0);
+  assert.equal(summary.outcome.correct, true);
+});
