@@ -392,13 +392,20 @@ export function useTajweedSession() {
         setListening(true);
         setActiveSource(opts.from ? 'clip' : 'mic');
 
-        const session = await model.listen({
-          from: opts.from,
-          heads: ENGINE_HEADS,
-          endOnSilenceMs: opts.from ? undefined : 1500,
-          pace: opts.from ? 'fast' : 'realTime',
-          backend: opts.from ? 'cpu' : 'auto',
-        });
+        const session = await model.listen(
+          opts.from
+            ? {
+                from: opts.from,
+                heads: ENGINE_HEADS,
+                pace: 'fast',
+                backend: 'cpu',
+              }
+            : {
+                heads: ENGINE_HEADS,
+                endOnSilenceMs: 1500,
+                backend: 'auto',
+              },
+        );
         sessionRef.current = session;
 
         let latestText = '';
