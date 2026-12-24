@@ -1,18 +1,36 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   TajweedClient,
   TajweedError,
+  type RecitedOutcome,
   type TajweedClip,
   type TajweedDiagnosis,
   type TajweedHeads,
   type TajweedModel,
+  type TajweedReferenceWord,
   type TajweedSession,
   type TajweedToken,
 } from '@quran-lab/tajweedformer';
 import { evaluateTake } from '../engine/feedbackEngine';
+import {
+  alignStreamingTake,
+  buildPhonemeTimeline,
+  createInitialAlignState,
+  mapRefWordToDisplayWordIndex,
+  tokenizeUthmaniAyah,
+  type LiveAlignState,
+  type PhonemeTimeline,
+} from '../engine/liveAligner';
 import { buildEngineInputFromReference } from '../engine/referenceAdapter';
 import { ERROR_MESSAGES_AR } from '../engine/labelsAr';
-import type { CalibrationData, EngineHeads, EngineResult, SitePreset } from '../engine/types';
+import type { CalibrationData, EngineResult, SitePreset } from '../engine/types';
+import {
+  extractEngineHeadsWindow,
+  summarizeAyahFeedback,
+  type AyahFeedbackSummary,
+  type WordFeedbackItem,
+} from '../engine/wordFeedback';
+import type { AyahVerse } from '../data/quranLoader';
 
 export const ENGINE_HEADS = [
   'log_probs',
@@ -50,13 +68,17 @@ function getOrCreateClient(): Promise<TajweedClient> {
   return sharedClientPromise;
 }
 
-export interface TakeEvaluationState {
-  surah: number;
+export interface CachedAyahReference {
   ayah: number;
-  heardText: string;
-  clipName: string | null;
-  contextName: string;
-  preset: SitePreset;
+  refUnits: { units: number[]; words: number[]; wordCount: number };
+  refWords: TajweedReferenceWord[];
+  displayWordCount: number;
+}
+
+export interface AyahEvaluationRecord {
+  ayah: number;
+  refWordCount: number;
+  displayWordCount: number;
   result: EngineResult;
   calibrationStatus: {
     sites: Record<string, string>;
@@ -64,7 +86,42 @@ export interface TakeEvaluationState {
     qalqalah: string;
     gemination: string;
   };
+}
+
+export interface TakeEvaluationState {
+  surah: number;
+  ayah: number;
+  fromAyah: number;
+  toAyah: number;
+  heardText: string;
+  clipName: string | null;
+  contextName: string;
+  preset: SitePreset;
+  result: EngineResult;
+  ayahResults: AyahEvaluationRecord[];
+  calibrationStatus: {
+    sites: Record<string, string>;
+    madd: string;
+    qalqalah: string;
+    gemination: string;
+  };
   flaggedWordCount: number;
+}
+
+export interface LiveTrackingSnapshot {
+  activeAyah: number;
+  /** Mapped display word index inside activeAyah (ready for DOM span match). */
+  activeWordIndex: number;
+  /** Exact DOM span key `${ayah}:${displayWordIndex}`. */
+  activeWordKey: string | null;
+  /** Smooth intra-word phonetic progress [0..1]. */
+  subwordProgress: number;
+  /** Skipped display word keys observed by live lookahead alignment. */
+  skippedWordKeys: string[];
+  /** True when auto-reanchor jumped cleanly to repeat or another ayah. */
+  reanchored: boolean;
+  /** Ayahs touched in the active take. */
+  visitedAyahs: number[];
 }
 
 export interface OriginCheckResult {
@@ -85,22 +142,6 @@ function formatSdkError(err: unknown): { code: string | null; message: string } 
     return { code: null, message: err.message };
   }
   return { code: null, message: 'حدث خطأ غير متوقع أثناء الاتصال بالمحرك.' };
-}
-
-function extractEngineHeads(heads: TajweedHeads): EngineHeads | null {
-  const lp = heads.get('log_probs');
-  const i1 = heads.get('inter1_log_probs');
-  const tl = heads.get('timing_log_probs');
-  const aq = heads.get('attr_qalqalah');
-  const gm = heads.get('gem');
-  if (!lp || !i1 || !tl || !aq || !gm) return null;
-  return {
-    log_probs: { frames: lp.frames, classes: lp.classes, values: lp.values },
-    inter1_log_probs: { frames: i1.frames, classes: i1.classes, values: i1.values },
-    timing_log_probs: { frames: tl.frames, classes: tl.classes, values: tl.values },
-    attr_qalqalah: { frames: aq.frames, classes: aq.classes, values: aq.values },
-    gem: { frames: gm.frames, classes: gm.classes, values: gm.values },
-  };
 }
 
 export function useTajweedSession() {
@@ -134,6 +175,7 @@ export function useTajweedSession() {
   const [pendingTokens, setPendingTokens] = useState<TajweedToken[]>([]);
   const [isFinal, setIsFinal] = useState(false);
 
+  const [tracking, setTracking] = useState<LiveTrackingSnapshot | null>(null);
   const [lastTake, setLastTake] = useState<TakeEvaluationState | null>(null);
   const [sampleAutoResult, setSampleAutoResult] = useState<{
     clipName: string;
@@ -149,6 +191,11 @@ export function useTajweedSession() {
   const modelRef = useRef<TajweedModel | null>(null);
   const sessionRef = useRef<TajweedSession | null>(null);
   const sampleRanRef = useRef(false);
+  const refCacheRef = useRef<Map<string, CachedAyahReference>>(new Map());
+  const alignStateRef = useRef<LiveAlignState | null>(null);
+  const timelineRef = useRef<PhonemeTimeline | null>(null);
+  const displayCountByAyahRef = useRef<Map<number, number>>(new Map());
+  const refCountByAyahRef = useRef<Map<number, number>>(new Map());
 
   const runOriginCheck = useCallback(async () => {
     const key = (import.meta.env.VITE_QURANLAB_KEY as string | undefined)?.trim();
@@ -205,7 +252,6 @@ export function useTajweedSession() {
     const client = await getOrCreateClient();
     clientRef.current = client;
 
-    // Prefetch ahead of use (resumable, no-op when already stored)
     setLoadingLabel('جارٍ تجهيز النموذج الصوتي محلياً...');
     await client
       .prefetch({
@@ -214,7 +260,7 @@ export function useTajweedSession() {
         },
       })
       .catch(() => {
-        // model() will surface the exact TajweedError if offline
+        // model() will surface exact TajweedError if offline
       });
 
     if (!sharedModelPromise) {
@@ -235,7 +281,6 @@ export function useTajweedSession() {
       backendName: model.backend.name,
     });
 
-    // Fetch public reference pack once if available
     if (model.reference && !model.reference.isDownloaded) {
       setLoadingLabel('جارٍ تنزيل جدول الوحدات المرجعية للآيات...');
       await model.reference.fetch().catch(() => {
@@ -251,7 +296,6 @@ export function useTajweedSession() {
     return { client, model };
   }, []);
 
-  // Initialize & prefetch cleanly at first launch
   useEffect(() => {
     let active = true;
     ensureReady().catch(async (err) => {
@@ -270,21 +314,95 @@ export function useTajweedSession() {
     };
   }, [ensureReady, runOriginCheck]);
 
-  // Helper to run the calibrated engine after a whole take ends
-  const evaluateWholeTake = useCallback(
+  const loadAyahReferencesForRange = useCallback(
     async (
       model: TajweedModel,
-      heads: TajweedHeads,
       surah: number,
-      ayah: number,
-      finalText: string,
-      clipName: string | null,
-      activePreset: SitePreset,
-      includeUnverified: boolean,
-    ) => {
-      if (!model.calibration || !model.reference) return null;
-      const engHeads = extractEngineHeads(heads);
-      if (!engHeads) return null;
+      centerAyah: number,
+      verses?: AyahVerse[],
+    ): Promise<CachedAyahReference[]> => {
+      if (!model.reference) return [];
+      if (!model.reference.isDownloaded) {
+        await model.reference.fetch().catch(() => {});
+      }
+
+      const maxAyah = verses && verses.length > 0 ? verses[verses.length - 1].ayah : centerAyah;
+      const minAyah = verses && verses.length > 0 ? verses[0].ayah : centerAyah;
+      const fromAyah = Math.max(minAyah, centerAyah - 1);
+      const toAyah = Math.min(maxAyah, centerAyah + 9);
+
+      const results: CachedAyahReference[] = [];
+      for (let a = fromAyah; a <= toAyah; a++) {
+        const cacheKey = `${surah}:${a}`;
+        const cached = refCacheRef.current.get(cacheKey);
+        if (cached) {
+          results.push(cached);
+          continue;
+        }
+        try {
+          const [refUnits, refWords] = await Promise.all([
+            model.reference.units(surah, a),
+            model.reference.words(surah, a),
+          ]);
+          const verseObj = verses?.find((v) => v.ayah === a);
+          const displayWordCount = verseObj
+            ? tokenizeUthmaniAyah(verseObj.text).phoneticWordCount
+            : refWords.length;
+
+          const entry: CachedAyahReference = {
+            ayah: a,
+            refUnits,
+            refWords,
+            displayWordCount,
+          };
+          refCacheRef.current.set(cacheKey, entry);
+          results.push(entry);
+        } catch {
+          // Stop fetching if reference pack unavailable for range
+        }
+      }
+      return results;
+    },
+    [],
+  );
+
+  const evaluateWholeTake = useCallback(
+    async (params: {
+      model: TajweedModel;
+      heads: TajweedHeads;
+      surah: number;
+      startAyah: number;
+      visitedAyahs: number[];
+      ayahSpansMs: Record<number, { startMs: number; endMs: number }>;
+      finalText: string;
+      clipName: string | null;
+      activePreset: SitePreset;
+      includeUnverified: boolean;
+      verses?: AyahVerse[];
+    }): Promise<{
+      state: TakeEvaluationState | null;
+      fromAyah: number;
+      toAyah: number;
+      outcome?: RecitedOutcome;
+      perAyah?: Record<number, RecitedOutcome>;
+    }> => {
+      const {
+        model,
+        heads,
+        surah,
+        startAyah,
+        visitedAyahs,
+        ayahSpansMs,
+        finalText,
+        clipName,
+        activePreset,
+        includeUnverified,
+        verses,
+      } = params;
+
+      if (!model.calibration || !model.reference) {
+        return { state: null, fromAyah: startAyah, toAyah: startAyah };
+      }
 
       setEvaluating(true);
       try {
@@ -294,22 +412,8 @@ export function useTajweedSession() {
           (diag?.context && calData.contexts[diag.context] ? diag.context : null) ??
           (calData.contexts[model.defaultContext] ? model.defaultContext : calData.default_context);
 
-        const refUnits = await model.reference.units(surah, ayah);
-        let refWords = [];
-        try {
-          refWords = await model.reference.words(surah, ayah);
-        } catch {
-          if (!model.reference.isDownloaded) {
-            await model.reference.fetch();
-            refWords = await model.reference.words(surah, ayah);
-          } else {
-            return null;
-          }
-        }
-
-        const input = buildEngineInputFromReference(refUnits, refWords);
         const ctx = calData.contexts[contextName];
-        if (!ctx) return null;
+        if (!ctx) return { state: null, fromAyah: startAyah, toAyah: startAyah };
 
         const optInList: string[] = [];
         if (includeUnverified) {
@@ -329,43 +433,135 @@ export function useTajweedSession() {
           }
         }
 
-        const result = evaluateTake(engHeads, calData, contextName, input, {
-          optIn: optInList,
-          tokenName: (id) => model.tokens.name(id) ?? String(id),
-        });
+        const sitesStatus: Record<string, string> = {};
+        for (const [k, v] of Object.entries(ctx.sites)) {
+          sitesStatus[k] = v.status;
+        }
+        const calibrationStatus = {
+          sites: sitesStatus,
+          madd: ctx.madd.status,
+          qalqalah: ctx.qalqalah.status,
+          gemination: ctx.gemination.status,
+        };
+
+        // Determine unique ordered ayahs actually covered
+        const targetAyahs =
+          visitedAyahs.length > 0
+            ? Array.from(new Set(visitedAyahs)).sort((a, b) => a - b)
+            : [startAyah];
+        const fromAyah = targetAyahs[0];
+        const toAyah = targetAyahs[targetAyahs.length - 1];
+        const isSingleAyah = targetAyahs.length === 1;
+
+        const ayahResults: AyahEvaluationRecord[] = [];
+        const perAyahOutcome: Record<number, RecitedOutcome> = {};
+        const allRules = new Set<string>();
+        let totalMistakes = 0;
+
+        for (const a of targetAyahs) {
+          const cacheKey = `${surah}:${a}`;
+          let cached = refCacheRef.current.get(cacheKey);
+          if (!cached) {
+            try {
+              const [refUnits, refWords] = await Promise.all([
+                model.reference.units(surah, a),
+                model.reference.words(surah, a),
+              ]);
+              const vObj = verses?.find((v) => v.ayah === a);
+              cached = {
+                ayah: a,
+                refUnits,
+                refWords,
+                displayWordCount: vObj ? tokenizeUthmaniAyah(vObj.text).phoneticWordCount : refWords.length,
+              };
+              refCacheRef.current.set(cacheKey, cached);
+            } catch {
+              continue;
+            }
+          }
+
+          const windowMs = isSingleAyah ? undefined : ayahSpansMs[a];
+          const engHeads = extractEngineHeadsWindow(heads, windowMs);
+          if (!engHeads || engHeads.log_probs.frames < 1) continue;
+
+          const input = buildEngineInputFromReference(cached.refUnits, cached.refWords);
+          const result = evaluateTake(engHeads, calData, contextName, input, {
+            optIn: optInList,
+            tokenName: (id) => model.tokens.name(id) ?? String(id),
+          });
+
+          const summary = summarizeAyahFeedback({
+            ayah: a,
+            refWordCount: cached.refWords.length,
+            displayWordCount: cached.displayWordCount,
+            result,
+            preset: activePreset,
+            calibrationStatus,
+          });
+
+          perAyahOutcome[a] = summary.outcome;
+          if (!summary.outcome.correct) {
+            totalMistakes += summary.outcome.mistakes ?? 1;
+            for (const r of summary.outcome.rules ?? []) allRules.add(r);
+          }
+
+          ayahResults.push({
+            ayah: a,
+            refWordCount: cached.refWords.length,
+            displayWordCount: cached.displayWordCount,
+            result,
+            calibrationStatus,
+          });
+        }
+
+        if (ayahResults.length === 0) {
+          return { state: null, fromAyah, toAyah };
+        }
+
+        const primaryRecord =
+          ayahResults.find((r) => r.ayah === startAyah) ?? ayahResults[0];
 
         const flaggedWords = new Set<number>();
-        for (const s of result.sites) {
+        for (const s of primaryRecord.result.sites) {
           if (s.flagged[activePreset]?.site_class) {
             flaggedWords.add(s.word);
           }
         }
 
-        const sitesStatus: Record<string, string> = {};
-        for (const [k, v] of Object.entries(ctx.sites)) {
-          sitesStatus[k] = v.status;
-        }
+        const overallOutcome: RecitedOutcome =
+          totalMistakes === 0
+            ? { correct: true }
+            : {
+                correct: false,
+                mistakes: totalMistakes,
+                rules: Array.from(allRules),
+              };
 
         const state: TakeEvaluationState = {
           surah,
-          ayah,
+          ayah: primaryRecord.ayah,
+          fromAyah,
+          toAyah,
           heardText: finalText,
           clipName,
           contextName,
           preset: activePreset,
-          result,
-          calibrationStatus: {
-            sites: sitesStatus,
-            madd: ctx.madd.status,
-            qalqalah: ctx.qalqalah.status,
-            gemination: ctx.gemination.status,
-          },
+          result: primaryRecord.result,
+          ayahResults,
+          calibrationStatus,
           flaggedWordCount: flaggedWords.size,
         };
         setLastTake(state);
-        return state;
+
+        return {
+          state,
+          fromAyah,
+          toAyah,
+          outcome: overallOutcome,
+          perAyah: perAyahOutcome,
+        };
       } catch {
-        return null;
+        return { state: null, fromAyah: startAyah, toAyah: startAyah };
       } finally {
         setEvaluating(false);
       }
@@ -373,10 +569,68 @@ export function useTajweedSession() {
     [],
   );
 
+  // Derived per-word feedback map updating instantaneously when preset changes
+  const wordFeedbackState = useMemo(() => {
+    const byWordKey: Record<string, WordFeedbackItem> = {};
+    const byAyah: Record<number, AyahFeedbackSummary> = {};
+    let matchedCount = 0;
+    let warningCount = 0;
+    let missedCount = 0;
+
+    if (!lastTake) {
+      return { byWordKey, byAyah, matchedCount, warningCount, missedCount };
+    }
+
+    for (const rec of lastTake.ayahResults) {
+      const summary = summarizeAyahFeedback({
+        ayah: rec.ayah,
+        refWordCount: rec.refWordCount,
+        displayWordCount: rec.displayWordCount,
+        result: rec.result,
+        preset,
+        calibrationStatus: rec.calibrationStatus,
+      });
+      byAyah[rec.ayah] = summary;
+      matchedCount += summary.matchedCount;
+      warningCount += summary.warningCount;
+      missedCount += summary.missedCount;
+      Object.assign(byWordKey, summary.words);
+    }
+
+    return { byWordKey, byAyah, matchedCount, warningCount, missedCount };
+  }, [lastTake, preset]);
+
+  const toDisplayTrackingSnapshot = useCallback((state: LiveAlignState): LiveTrackingSnapshot => {
+    const refCount = refCountByAyahRef.current.get(state.activeAyah) ?? 1;
+    const dispCount = displayCountByAyahRef.current.get(state.activeAyah) ?? refCount;
+    const dispWordIdx = mapRefWordToDisplayWordIndex(state.activeWordIndex, refCount, dispCount);
+
+    const mappedSkipped = state.skippedWordKeys.map((k) => {
+      const [aStr, wStr] = k.split(':');
+      const aNum = Number(aStr);
+      const wNum = Number(wStr);
+      const rc = refCountByAyahRef.current.get(aNum) ?? 1;
+      const dc = displayCountByAyahRef.current.get(aNum) ?? rc;
+      return `${aNum}:${mapRefWordToDisplayWordIndex(wNum, rc, dc)}`;
+    });
+
+    return {
+      activeAyah: state.activeAyah,
+      activeWordIndex: dispWordIdx,
+      activeWordKey: `${state.activeAyah}:${dispWordIdx}`,
+      subwordProgress: state.subwordProgress,
+      skippedWordKeys: mappedSkipped,
+      reanchored: state.reanchored,
+      visitedAyahs: state.visitedAyahs,
+    };
+  }, []);
+
   const runTake = useCallback(
     async (opts: {
       surah: number;
       ayah: number;
+      startWordIndex?: number;
+      verses?: AyahVerse[];
       from?: TajweedClip;
     }) => {
       if (listening) return null;
@@ -389,6 +643,33 @@ export function useTajweedSession() {
 
       try {
         const { client, model } = await ensureReady();
+
+        // Prepare phonetic reference timeline across the active Mushaf page/window
+        const refEntries = await loadAyahReferencesForRange(
+          model,
+          opts.surah,
+          opts.ayah,
+          opts.verses,
+        );
+        displayCountByAyahRef.current.clear();
+        refCountByAyahRef.current.clear();
+        for (const e of refEntries) {
+          displayCountByAyahRef.current.set(e.ayah, e.displayWordCount);
+          refCountByAyahRef.current.set(e.ayah, e.refWords.length);
+        }
+
+        const timeline = buildPhonemeTimeline(
+          refEntries.map((e) => ({ ayah: e.ayah, words: e.refWords })),
+        );
+        timelineRef.current = timeline;
+        const initAlign = createInitialAlignState(
+          timeline,
+          opts.ayah,
+          opts.startWordIndex ?? 0,
+        );
+        alignStateRef.current = initAlign;
+        setTracking(toDisplayTrackingSnapshot(initAlign));
+
         setListening(true);
         setActiveSource(opts.from ? 'clip' : 'mic');
 
@@ -415,13 +696,17 @@ export function useTajweedSession() {
           setSettledTokens(chunk.decoded.tokens.slice(0, chunk.decoded.settled));
           setPendingTokens(chunk.decoded.tokens.slice(chunk.decoded.settled));
           setIsFinal(chunk.decoded.isFinal);
-        }
 
-        // Report recited ayah range cleanly (one range per take)
-        try {
-          session.reportRecited(opts.surah, opts.ayah, opts.ayah);
-        } catch {
-          // ignore if session already finalized
+          if (timelineRef.current && alignStateRef.current && timelineRef.current.words.length > 0) {
+            const nextAlign = alignStreamingTake(
+              timelineRef.current,
+              alignStateRef.current,
+              chunk.decoded.tokens,
+              chunk.decoded.settled,
+            );
+            alignStateRef.current = nextAlign;
+            setTracking(toDisplayTrackingSnapshot(nextAlign));
+          }
         }
 
         const wholeHeads = await session.finish();
@@ -429,19 +714,37 @@ export function useTajweedSession() {
         setListening(false);
         setActiveSource(null);
 
+        const finalAlign = alignStateRef.current;
+        const evalResult = await evaluateWholeTake({
+          model,
+          heads: wholeHeads,
+          surah: opts.surah,
+          startAyah: opts.ayah,
+          visitedAyahs: finalAlign?.visitedAyahs ?? [opts.ayah],
+          ayahSpansMs: finalAlign?.ayahSpansMs ?? {},
+          finalText: latestText,
+          clipName: opts.from ? opts.from.name : null,
+          activePreset: preset,
+          includeUnverified: optInUnverified,
+          verses: opts.verses,
+        });
+
+        // Report recited ayah range cleanly (with calibrated outcome when available)
+        try {
+          if (evalResult.outcome) {
+            session.reportRecited(opts.surah, evalResult.fromAyah, evalResult.toAyah, {
+              outcome: evalResult.outcome,
+              perAyah: evalResult.perAyah,
+            });
+          } else {
+            session.reportRecited(opts.surah, evalResult.fromAyah, evalResult.toAyah);
+          }
+        } catch {
+          // ignore if reporting window expired
+        }
+
         const diag = await client.diagnose().catch(() => null);
         if (diag) setDiagnosis(diag);
-
-        await evaluateWholeTake(
-          model,
-          wholeHeads,
-          opts.surah,
-          opts.ayah,
-          latestText,
-          opts.from ? opts.from.name : null,
-          preset,
-          optInUnverified,
-        );
 
         return { text: latestText, diagnosis: diag };
       } catch (err) {
@@ -458,8 +761,37 @@ export function useTajweedSession() {
         return null;
       }
     },
-    [ensureReady, evaluateWholeTake, listening, optInUnverified, preset, runOriginCheck],
+    [
+      ensureReady,
+      evaluateWholeTake,
+      listening,
+      loadAyahReferencesForRange,
+      optInUnverified,
+      preset,
+      runOriginCheck,
+      toDisplayTrackingSnapshot,
+    ],
   );
+
+  const setManualCursor = useCallback((ayah: number, wordIndex: number) => {
+    setTracking({
+      activeAyah: ayah,
+      activeWordIndex: wordIndex,
+      activeWordKey: `${ayah}:${wordIndex}`,
+      subwordProgress: 0.16,
+      skippedWordKeys: [],
+      reanchored: false,
+      visitedAyahs: [ayah],
+    });
+  }, []);
+
+  const clearFeedback = useCallback(() => {
+    setLastTake(null);
+    setHeardText('');
+    setSettledTokens([]);
+    setPendingTokens([]);
+    setIsFinal(false);
+  }, []);
 
   const stop = useCallback(async () => {
     const s = sessionRef.current;
@@ -487,7 +819,6 @@ export function useTajweedSession() {
     setActiveSource(null);
   }, []);
 
-  // End take when page becomes hidden (per ref/web.md)
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden && sessionRef.current) {
@@ -498,7 +829,6 @@ export function useTajweedSession() {
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [stop]);
 
-  // Dev-only automated ?quranlab-sample runner (per ref/web.md)
   useEffect(() => {
     if (!import.meta.env.DEV) return;
     if (sampleRanRef.current) return;
@@ -539,17 +869,28 @@ export function useTajweedSession() {
     settledTokens,
     pendingTokens,
     isFinal,
+    tracking,
     lastTake,
+    wordFeedbackState,
     sampleAutoResult,
     preset,
     setPreset,
     optInUnverified,
     setOptInUnverified,
-    startMic: (surah: number, ayah: number) => runTake({ surah, ayah }),
-    playSampleClip: (surah: number, ayah: number, clip?: TajweedClip) => {
+    setManualCursor,
+    clearFeedback,
+    startMic: (surah: number, ayah: number, verses?: AyahVerse[], startWordIndex?: number) =>
+      runTake({ surah, ayah, verses, startWordIndex }),
+    playSampleClip: (
+      surah: number,
+      ayah: number,
+      clip?: TajweedClip,
+      verses?: AyahVerse[],
+      startWordIndex?: number,
+    ) => {
       const target = clip ?? sampleClips[0];
       if (!target) return Promise.resolve(null);
-      return runTake({ surah, ayah, from: target });
+      return runTake({ surah, ayah, verses, startWordIndex, from: target });
     },
     stop,
     cancel,

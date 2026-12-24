@@ -16,9 +16,11 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('recite');
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('murattal-theme') === 'dark';
+      const saved = localStorage.getItem('murattal-theme');
+      if (saved === 'light') return false;
+      return true;
     } catch {
-      return false;
+      return true;
     }
   });
 
@@ -78,9 +80,18 @@ export default function App() {
   const currentChapter = chapters.find((c) => c.id === selectedSurah) ?? null;
 
   const handleSelectSurah = (id: number) => {
+    sdk.clearFeedback();
     setSelectedSurah(id);
     setSelectedAyah(1);
+    sdk.setManualCursor(1, 0);
     setActiveTab('recite');
+  };
+
+  const handleSelectAyah = (ayah: number) => {
+    setSelectedAyah(ayah);
+    if (!sdk.listening) {
+      sdk.setManualCursor(ayah, 0);
+    }
   };
 
   const handlePrimaryAction = () => {
@@ -88,12 +99,12 @@ export default function App() {
       void sdk.stop();
     } else {
       setActiveTab('recite');
-      void sdk.startMic(selectedSurah, selectedAyah);
+      void sdk.startMic(selectedSurah, selectedAyah, verses);
     }
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#FAF8F4] text-[#13201C] dark:bg-[#0E1513] dark:text-[#F0EDE5]">
+    <div className="flex min-h-screen flex-col text-[#1C1917] dark:text-[#F3E9D6]">
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -109,7 +120,7 @@ export default function App() {
             verses={verses}
             versesLoading={versesLoading}
             selectedAyah={selectedAyah}
-            onSelectAyah={setSelectedAyah}
+            onSelectAyah={handleSelectAyah}
             onOpenSurahs={() => setActiveTab('surahs')}
             onOpenRules={() => setActiveTab('rules')}
             darkMode={darkMode}
@@ -125,6 +136,8 @@ export default function App() {
             settledTokens={sdk.settledTokens}
             pendingTokens={sdk.pendingTokens}
             isFinal={sdk.isFinal}
+            tracking={sdk.tracking}
+            wordFeedbackState={sdk.wordFeedbackState}
             sampleClips={sdk.sampleClips}
             lastTake={sdk.lastTake}
             sampleAutoResult={sdk.sampleAutoResult}
@@ -132,10 +145,21 @@ export default function App() {
             onChangePreset={sdk.setPreset}
             optInUnverified={sdk.optInUnverified}
             onToggleOptInUnverified={sdk.setOptInUnverified}
-            onStartMic={() => void sdk.startMic(selectedSurah, selectedAyah)}
-            onPlaySample={(clip) => void sdk.playSampleClip(selectedSurah, selectedAyah, clip)}
+            onSelectManualWord={(ayah, wordIndex) => sdk.setManualCursor(ayah, wordIndex)}
+            onStartMic={(startAyah, startWordIndex) =>
+              void sdk.startMic(
+                selectedSurah,
+                startAyah ?? selectedAyah,
+                verses,
+                startWordIndex ?? 0,
+              )
+            }
+            onPlaySample={(clip) =>
+              void sdk.playSampleClip(selectedSurah, selectedAyah, clip, verses)
+            }
             onStop={() => void sdk.stop()}
             onRetryInit={() => void sdk.retryInit()}
+            onClearFeedback={sdk.clearFeedback}
           />
         )}
 
@@ -159,9 +183,10 @@ export default function App() {
         )}
       </main>
 
-      <footer className="mt-10 border-t border-[#13201C]/8 py-6 text-center text-xs text-[#66746E] dark:border-white/8 dark:text-[#8CA098]">
+      <footer className="mt-10 border-t border-[#8C5A2B]/20 py-5 text-center text-xs text-[#6B4E2E] dark:border-[#DEAB65]/20 dark:text-[#A8BDB2]">
         <div className="mx-auto max-w-5xl px-4 sm:px-6">
-          مُرتَّل · الرسم العثماني برواية حفص عن عاصم (خط مجمع الملك فهد لطباعة المصحف الشريف) · التعرف الصوتي عبر TajweedFormer SDK 4 من مختبر القرآن (مجاني وفق ترخيص NPL-1.3)
+          مُرتَّل · الرسم العثماني برواية حفص عن عاصم · التعرف الصوتي والتقييم المعاير عبر TajweedFormer
+          SDK 4 من مختبر القرآن (NPL-1.3)
         </div>
       </footer>
     </div>

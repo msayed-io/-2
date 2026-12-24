@@ -25,28 +25,28 @@ export function DiagnosticsView({
     <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-[#13201C] dark:text-[#F0EDE5]">
+          <h1 className="font-display-kufi text-2xl font-bold text-[#8C5A2B] dark:text-[#DEAB65]">
             تشخيص الحزمة والخصوصية
           </h1>
-          <p className="mt-1 text-sm text-[#55635D] dark:text-[#9CB0A8]">
+          <p className="mt-1 text-sm text-[#6B4E2E] dark:text-[#C5D2C9]">
             بيانات حية مباشرة من التقرير التشخيصي الرسمي لحزمة TajweedFormer SDK 4.
           </p>
         </div>
         <button
           type="button"
           onClick={onRefresh}
-          className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-[#13201C]/15 bg-white px-4 py-2 text-sm font-medium text-[#13201C] transition-colors hover:bg-[#FAF8F4] dark:border-white/15 dark:bg-[#141D1A] dark:text-[#F0EDE5] dark:hover:bg-white/5"
+          className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl border border-[#8C5A2B]/30 bg-[#FBF3E6] px-4 py-2 text-sm font-semibold text-[#5E3A0D] transition-colors hover:bg-[#EFE7D8] dark:border-[#DEAB65]/30 dark:bg-[#0C332E]/85 dark:text-[#DEAB65] dark:hover:bg-[#0C332E]"
         >
           <RefreshCw className="h-4 w-4" />
           <span>تحديث التقرير</span>
         </button>
       </div>
 
-      <section className="mt-6 rounded-2xl border border-[#13201C]/10 bg-white p-6 dark:border-white/10 dark:bg-[#141D1A]">
-        <h2 className="text-base font-semibold text-[#13201C] dark:text-[#F0EDE5]">
+      <section className="mt-6 rounded-[18px_18px_6px_6px] border border-[#8C5A2B]/25 bg-[#FBF3E6] p-6 dark:border-[#DEAB65]/25 dark:bg-[#0C332E]/85">
+        <h2 className="font-display-kufi text-base font-semibold text-[#8C5A2B] dark:text-[#DEAB65]">
           حالة المحرك المحلي
         </h2>
-        <dl className="mt-4 divide-y divide-[#13201C]/8 text-sm dark:divide-white/8">
+        <dl className="mt-4 divide-y divide-[#8C5A2B]/15 text-sm dark:divide-[#DEAB65]/15">
           <Row label="إصدار الحزمة (SDK)" value={diagnosis?.sdk.version ?? '—'} mono />
           <Row label="أحدث إصدار متاح" value={diagnosis?.sdk.latest ?? '—'} mono />
           <Row
@@ -82,11 +82,11 @@ export function DiagnosticsView({
         </dl>
       </section>
 
-      <section className="mt-6 rounded-2xl border border-[#13201C]/10 bg-white p-6 dark:border-white/10 dark:bg-[#141D1A]">
-        <h2 className="text-base font-semibold text-[#13201C] dark:text-[#F0EDE5]">
+      <section className="mt-6 rounded-[18px_18px_6px_6px] border border-[#8C5A2B]/25 bg-[#FBF3E6] p-6 dark:border-[#DEAB65]/25 dark:bg-[#0C332E]/85">
+        <h2 className="font-display-kufi text-base font-semibold text-[#8C5A2B] dark:text-[#DEAB65]">
           محرك التقييم المعاير والترخيص (NPL-1.3)
         </h2>
-        <ul className="mt-3 space-y-2 text-sm leading-relaxed text-[#35453F] dark:text-[#C4D3CD]">
+        <ul className="mt-3 space-y-2 text-sm leading-relaxed text-[#5E3A0D] dark:text-[#E5D9C3]">
           <li>
             • يعمل المحرك محلياً على جهاز المتعلم داخل إطار مختبر القرآن، ولا تُرسل التسجيلات الصوتية إلى أي خادم إلا إذا وافق المتعلم بنفسه عبر نافذة الحزمة الرسمية.
           </li>
@@ -108,9 +108,9 @@ export function DiagnosticsView({
 function Row({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-      <dt className="text-[#55635D] dark:text-[#9CB0A8]">{label}</dt>
+      <dt className="text-[#6B4E2E] dark:text-[#C5D2C9]">{label}</dt>
       <dd
-        className={`text-[#13201C] dark:text-[#F0EDE5] ${mono ? 'font-mono-tech text-xs' : 'font-medium'}`}
+        className={`text-[#1C1917] dark:text-[#F3E9D6] ${mono ? 'font-mono-tech text-xs' : 'font-medium'}`}
         dir={mono ? 'ltr' : 'rtl'}
       >
         {value}

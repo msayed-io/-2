@@ -11,24 +11,38 @@
 
 :root {
   --font-uthmani: "KFGQPC Uthmanic Hafs", "Amiri Quran", serif;
+  --font-display: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
   --font-ui: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+
+  /* Ayah Capsule Studio Palette */
+  --ink: #06201d;
+  --leaf: #0c332e;
+  --emerald-glow: #124a42;
+  --gold: #deab65;
+  --gold-light: #f0c987;
+  --gold-deep: #c8924a;
+  --paper: #f3e9d6;
+  --mushaf-frame: #efe7d8;
+  --mushaf-sheet: #fbf3e6;
+  --mushaf-border: #8c5a2b;
+  --mushaf-ink: #1c1917;
 }
 
 @layer base {
   html {
     font-family: var(--font-ui);
     direction: rtl;
-    background-color: #faf8f4;
-    color: #13201c;
+    background-color: #faf6ee;
+    color: #1c1917;
     scroll-behavior: smooth;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
   html.dark {
-    background-color: #0e1513;
-    color: #f0ede5;
+    background-color: #06201d;
+    color: #f3e9d6;
   }
 
   body {
@@ -38,18 +52,23 @@
     color: inherit;
   }
 
+  html.dark body {
+    background: radial-gradient(1200px 700px at 30% 0, #124a42, #06201d 70%);
+    background-attachment: fixed;
+  }
+
   button,
   a,
   input,
   select {
-    outline-color: #0f5a45;
+    outline-color: #8c5a2b;
   }
 
   .dark button,
   .dark a,
   .dark input,
   .dark select {
-    outline-color: #46a887;
+    outline-color: #deab65;
   }
 }
 
@@ -59,6 +78,10 @@
   text-rendering: optimizeLegibility;
 }
 
+.font-display-kufi {
+  font-family: var(--font-display);
+}
+
 .font-mono-tech {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -66,6 +89,73 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Hide scrollbars cleanly while keeping smooth scrolling */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Ayah Capsule Floating Glass Lens */
+.ayah-capsule-glass {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  border-radius: 9999px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 252, 244, 0.56) 0%,
+    rgba(251, 243, 230, 0.34) 55%,
+    rgba(222, 171, 101, 0.24) 100%
+  );
+  border: 1.5px solid rgba(140, 90, 43, 0.52);
+  box-shadow:
+    0 10px 26px rgba(70, 45, 15, 0.24),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.9),
+    inset 0 -1px 0 rgba(140, 90, 43, 0.32);
+  backdrop-filter: blur(2.5px) saturate(1.12);
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+  will-change: transform, width, height, opacity;
+  overflow: hidden;
+  z-index: 10;
+}
+
+.ayah-capsule-fill {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    270deg,
+    rgba(222, 171, 101, 0.42) 0%,
+    rgba(240, 201, 135, 0.28) 70%,
+    rgba(222, 171, 101, 0.08) 100%
+  );
+  transform-origin: right center;
+  transition: transform 90ms linear;
+  pointer-events: none;
+}
+
+.ayah-capsule-ghost {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  border-radius: 9999px;
+  border: 1px solid rgba(222, 171, 101, 0.45);
+  background: rgba(251, 243, 230, 0.35);
+  box-shadow: 0 6px 16px rgba(70, 45, 15, 0.14);
+  transition:
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 9;
 }
 
 @media (prefers-reduced-motion: reduce) {
