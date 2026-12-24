@@ -8,9 +8,9 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { AyahVerse } from '../data/quranLoader';
+import type { AyahVerse, ChapterMeta } from '../data/quranLoader';
 import { toArabicIndic } from '../engine/labelsAr';
-import { tokenizeUthmaniAyah } from '../engine/liveAligner';
+import { tokenizeUthmaniAyah, type LiveWordMatchStatus } from '../engine/liveAligner';
 import type { WordFeedbackItem } from '../engine/wordFeedback';
 import type { LiveTrackingSnapshot } from '../hooks/useTajweedSession';
 
@@ -22,17 +22,23 @@ interface CapsuleRect {
 }
 
 interface MushafCapsuleStageProps {
+  chapter: ChapterMeta | null;
   verses: AyahVerse[];
   versesLoading: boolean;
-  showAllSurah: boolean;
-  bismillahPre: boolean;
   selectedAyah: number;
   totalVersesCount: number;
   listening: boolean;
   tracking: LiveTrackingSnapshot | null;
   wordFeedbackByKey: Record<string, WordFeedbackItem>;
+  hifdhMode: boolean;
+  revealedKeys: ReadonlySet<string>;
+  hintedKeys: ReadonlySet<string>;
+  hiddenAnchorAyahs: ReadonlySet<number>;
+  pausePromptWordKey: string | null;
   onSelectAyah: (ayah: number) => void;
   onSelectManualWord: (ayah: number, wordIndex: number) => void;
+  onPeekWord: (wordKey: string) => void;
+  onToggleAnchorHidden: (ayah: number) => void;
   onSkipToNextAyah: (nextAyah: number) => void;
   onRetryFromWord: (ayah: number, wordIndex: number) => void;
   onOpenRules: () => void;
@@ -43,21 +49,32 @@ const BISMILLAH_UTHMANI = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰن�
 function AyahMarker({ number }: { number: number }) {
   return (
     <span
-      className="mx-1.5 inline-flex items-center justify-center align-middle text-[#8C5A2B]"
+      className="mx-1.5 inline-flex items-center justify-center align-middle text-[#5C5549] dark:text-white/65"
       aria-label={`آية ${number}`}
     >
       <svg
-        width="30"
-        height="30"
+        width="28"
+        height="28"
         viewBox="0 0 36 36"
         className="inline-block"
         aria-hidden="true"
       >
-        <path
-          d="M18 2l3.8 4.4 5.8-.7.7 5.8L33 15.3 29.7 20l1.9 5.5-5.5 1.9L23.3 32 18 29.5 12.7 32l-2.8-4.6-5.5-1.9L6.3 20 3 15.3l4.7-3.8.7-5.8 5.8.7L18 2z"
+        <circle
+          cx="18"
+          cy="18"
+          r="14.5"
           fill="none"
           stroke="currentColor"
-          strokeWidth="1.4"
+          strokeWidth="1.25"
+        />
+        <circle
+          cx="18"
+          cy="18"
+          r="11.5"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="0.65"
+          strokeDasharray="1.5 2"
         />
         <text
           x="18"
@@ -76,17 +93,23 @@ function AyahMarker({ number }: { number: number }) {
 }
 
 export function MushafCapsuleStage({
+  chapter,
   verses,
   versesLoading,
-  showAllSurah,
-  bismillahPre,
   selectedAyah,
   totalVersesCount,
   listening,
   tracking,
   wordFeedbackByKey,
+  hifdhMode,
+  revealedKeys,
+  hintedKeys,
+  hiddenAnchorAyahs,
+  pausePromptWordKey,
   onSelectAyah,
   onSelectManualWord,
+  onPeekWord,
+  onToggleAnchorHidden,
   onSkipToNextAyah,
   onRetryFromWord,
   onOpenRules,
@@ -95,39 +118,34 @@ export function MushafCapsuleStage({
   const wordRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const prevRectRef = useRef<CapsuleRect | null>(null);
   const lastScrolledLineRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef<boolean>(false);
 
   const [capsuleRect, setCapsuleRect] = useState<CapsuleRect | null>(null);
   const [ghostRect, setGhostRect] = useState<CapsuleRect | null>(null);
   const [activePopoverKey, setActivePopoverKey] = useState<string | null>(null);
 
-  const visibleVerses = useMemo(() => {
-    if (showAllSurah) return verses;
-    const single = verses.find((v) => v.ayah === selectedAyah) ?? verses[0];
-    return single ? [single] : [];
-  }, [selectedAyah, showAllSurah, verses]);
-
   const tokenizedVerses = useMemo(() => {
-    return visibleVerses.map((v) => ({
+    return verses.map((v) => ({
       verse: v,
       parsed: tokenizeUthmaniAyah(v.text),
     }));
-  }, [visibleVerses]);
+  }, [verses]);
 
-  // Active word key is driven by streaming aligner while listening, or defaults to first word of selectedAyah
   const activeWordKey = useMemo(() => {
-    if (tracking?.activeWordKey && visibleVerses.some((v) => v.ayah === tracking.activeAyah)) {
+    if (tracking?.activeWordKey && verses.some((v) => v.ayah === tracking.activeAyah)) {
       return tracking.activeWordKey;
     }
-    const fallbackAyah = visibleVerses.some((v) => v.ayah === selectedAyah)
+    const fallbackAyah = verses.some((v) => v.ayah === selectedAyah)
       ? selectedAyah
-      : visibleVerses[0]?.ayah;
+      : verses[0]?.ayah;
     return fallbackAyah !== undefined ? `${fallbackAyah}:0` : null;
-  }, [selectedAyah, tracking, visibleVerses]);
+  }, [selectedAyah, tracking, verses]);
 
   const subwordProgress = tracking?.subwordProgress ?? (listening ? 0.14 : 1);
+  const liveCommitted = tracking?.committedWords ?? {};
   const skippedSet = useMemo(() => new Set(tracking?.skippedWordKeys ?? []), [tracking]);
 
-  // Compute precise floating capsule rectangle relative to the Mushaf sheet container
   const updateCapsulePosition = useMemo(() => {
     return () => {
       const sheet = sheetRef.current;
@@ -145,10 +163,10 @@ export function MushafCapsuleStage({
       const wordBox = targetEl.getBoundingClientRect();
       if (wordBox.width === 0 || wordBox.height === 0) return;
 
-      const padX = 11;
+      const padX = 10;
       const padY = 4;
-      const fontSizePx = Number.parseFloat(window.getComputedStyle(targetEl).fontSize) || 36;
-      const maxPillH = Math.round(fontSizePx * 1.62);
+      const fontSizePx = Number.parseFloat(window.getComputedStyle(targetEl).fontSize) || 34;
+      const maxPillH = Math.round(fontSizePx * 1.56);
       const rawH = Math.min(wordBox.height + padY * 2, maxPillH);
       const rawW = Math.max(wordBox.width + padX * 2, rawH * 1.15);
       const centerX = wordBox.left - sheetBox.left + sheet.scrollLeft + wordBox.width / 2;
@@ -162,7 +180,6 @@ export function MushafCapsuleStage({
       };
 
       const prev = prevRectRef.current;
-      // Spawn smooth ghost-pill fade when wrapping across lines (matches HTML reference `gh`)
       if (prev && Math.abs(next.y - prev.y) > prev.h * 0.55) {
         setGhostRect(prev);
         window.setTimeout(() => {
@@ -173,8 +190,7 @@ export function MushafCapsuleStage({
       prevRectRef.current = next;
       setCapsuleRect(next);
 
-      // Auto-center active word on screen when line changes during recitation or reanchor
-      const quantizedLine = Math.round(next.y / 28);
+      const quantizedLine = Math.round(next.y / 32);
       if (listening && lastScrolledLineRef.current !== quantizedLine) {
         lastScrolledLineRef.current = quantizedLine;
         targetEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
@@ -184,7 +200,7 @@ export function MushafCapsuleStage({
 
   useLayoutEffect(() => {
     updateCapsulePosition();
-  }, [updateCapsulePosition, tokenizedVerses, showAllSurah]);
+  }, [updateCapsulePosition, tokenizedVerses, hifdhMode]);
 
   useEffect(() => {
     const sheet = sheetRef.current;
@@ -205,80 +221,93 @@ export function MushafCapsuleStage({
     };
   }, [updateCapsulePosition]);
 
-  // Clear popover if a new take starts
   useEffect(() => {
     if (listening) setActivePopoverKey(null);
   }, [listening]);
 
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
   const activeFeedbackItem = activePopoverKey ? wordFeedbackByKey[activePopoverKey] : null;
-  const currentActiveAyah = tracking?.activeAyah ?? selectedAyah;
+  const liveStatusOfPopover = activePopoverKey ? liveCommitted[activePopoverKey] : undefined;
 
   return (
-    <div className="relative rounded-[18px_18px_8px_8px] bg-[#EFE7D8] p-3 shadow-[0_18px_48px_rgba(0,0,0,0.28)] sm:p-5">
-      {/* Authentic Inner Parchment Sheet with Double Bronze Border (#8C5A2B on #FBF3E6) */}
-      <div
-        ref={sheetRef}
-        data-testid="mushaf-sheet"
-        className="no-scrollbar relative max-h-[62vh] overflow-y-auto rounded-[12px] border-[3px] border-double border-[#8C5A2B] bg-[#FBF3E6] px-5 py-6 text-[#1C1917] sm:px-10 sm:py-8"
-      >
-        {/* Ghost Capsule Trail on Line Wrap */}
-        {ghostRect && (
+    <div
+      ref={sheetRef}
+      data-testid="mushaf-sheet"
+      className="no-scrollbar relative mx-auto h-full w-full overflow-y-auto px-5 pt-20 pb-36 sm:px-10 sm:pt-22 sm:pb-40"
+    >
+      {/* Ghost Capsule Trail on Line Wrap */}
+      {ghostRect && (
+        <div
+          aria-hidden="true"
+          className="ayah-capsule-ghost opacity-0"
+          style={{
+            width: `${ghostRect.w}px`,
+            height: `${ghostRect.h}px`,
+            transform: `translate3d(${ghostRect.x}px, ${ghostRect.y}px, 0) scale(0.94)`,
+          }}
+        />
+      )}
+
+      {/* Smooth Floating Word-Tracking Capsule */}
+      {capsuleRect && (
+        <div
+          data-testid="ayah-glass-capsule"
+          data-active-word={activeWordKey ?? ''}
+          aria-hidden="true"
+          className="ayah-capsule-glass"
+          style={{
+            width: `${capsuleRect.w}px`,
+            height: `${capsuleRect.h}px`,
+            transform: `translate3d(${capsuleRect.x}px, ${capsuleRect.y}px, 0)`,
+            opacity: listening || tracking ? 1 : 0.65,
+          }}
+        >
           <div
-            aria-hidden="true"
-            className="ayah-capsule-ghost opacity-0"
+            className="ayah-capsule-fill"
             style={{
-              width: `${ghostRect.w}px`,
-              height: `${ghostRect.h}px`,
-              transform: `translate3d(${ghostRect.x}px, ${ghostRect.y}px, 0) scale(0.94)`,
+              transform: `scaleX(${Math.max(0.08, Math.min(1, subwordProgress))})`,
             }}
           />
-        )}
+        </div>
+      )}
 
-        {/* Active Floating Glass Capsule + Intra-word Timing Progress */}
-        {capsuleRect && (
-          <div
-            data-testid="ayah-glass-capsule"
-            data-active-word={activeWordKey ?? ''}
-            aria-hidden="true"
-            className="ayah-capsule-glass"
-            style={{
-              width: `${capsuleRect.w}px`,
-              height: `${capsuleRect.h}px`,
-              transform: `translate3d(${capsuleRect.x}px, ${capsuleRect.y}px, 0)`,
-              opacity: listening || tracking ? 1 : 0.72,
-            }}
-          >
-            <div
-              className="ayah-capsule-fill"
-              style={{
-                transform: `scaleX(${Math.max(0.08, Math.min(1, subwordProgress))})`,
-              }}
-            />
+      <div className="relative z-10 mx-auto max-w-[44rem]">
+        {/* Authentic Minimal Calligraphic Surah Banner (matches video) */}
+        {chapter && (
+          <div className="mb-5 text-center">
+            <div className="inline-flex items-center justify-center gap-4 border-y border-black/10 px-8 py-2 dark:border-white/12">
+              <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
+              <h2 className="font-uthmani text-2xl text-[#141413] sm:text-3xl dark:text-[#F5F2EA]">
+                سورة {chapter.nameArabic}
+              </h2>
+              <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
+            </div>
           </div>
         )}
 
-        {/* Bismillah header when applicable */}
-        {bismillahPre && (
-          <div className="font-uthmani relative z-20 mb-4 text-center text-2xl text-[#1C1917]/90 sm:text-3xl">
+        {/* Bismillah centered beneath banner */}
+        {chapter?.bismillahPre && (
+          <div className="font-uthmani mb-7 text-center text-[1.75rem] text-[#141413]/90 sm:text-[2.1rem] dark:text-[#F5F2EA]/92">
             {BISMILLAH_UTHMANI}
           </div>
         )}
 
         {versesLoading ? (
-          <div className="py-14 text-center text-sm font-medium text-[#6B4E2E]">
-            جارٍ تحميل آيات السورة بالرسم العثماني...
+          <div className="py-24 text-center text-sm text-[#6B655B] dark:text-white/55">
+            جارٍ فتح صفحة المصحف...
           </div>
         ) : (
           <div
-            className={`font-uthmani relative z-20 text-center text-[#1C1917] ${
-              showAllSurah
-                ? 'text-[1.95rem] leading-[2.65] sm:text-[2.25rem]'
-                : 'my-4 text-[2.25rem] leading-[2.7] sm:text-[2.7rem]'
-            }`}
             dir="rtl"
+            className="font-uthmani text-center text-[1.85rem] leading-[2.85] text-[#141413] sm:text-[2.45rem] sm:leading-[2.85] dark:text-[#F5F2EA]"
           >
             {tokenizedVerses.map(({ verse, parsed }) => {
-              const isAyahSelected = verse.ayah === currentActiveAyah;
               const lastIdx = parsed.tokens.length - 1;
 
               const renderToken = (tok: (typeof parsed.tokens)[number], tIdx: number) => {
@@ -286,7 +315,7 @@ export function MushafCapsuleStage({
                   return (
                     <span
                       key={`${verse.key}-orn-${tIdx}`}
-                      className="mx-1 text-[#8C5A2B] select-none"
+                      className="mx-1 select-none text-[#8C5A2B] dark:text-white/60"
                     >
                       {tok.text}{' '}
                     </span>
@@ -294,24 +323,44 @@ export function MushafCapsuleStage({
                 }
 
                 const wKey = `${verse.ayah}:${tok.wordIndex}`;
-                const isActiveWord = activeWordKey === wKey;
                 const fb = wordFeedbackByKey[wKey];
+                const liveStatus: LiveWordMatchStatus | undefined = liveCommitted[wKey];
                 const isSkippedLive = listening && skippedSet.has(wKey);
 
-                let wordToneClass = 'hover:bg-[#DEAB65]/22';
-                if (fb) {
-                  if (fb.status === 'matched') {
-                    wordToneClass =
-                      'text-[#14533B] underline decoration-[#1B7A54]/60 decoration-2 underline-offset-[11px] hover:bg-[#1B7A54]/10';
-                  } else if (fb.status === 'warning') {
-                    wordToneClass =
-                      'rounded-md bg-[#DEAB65]/28 text-[#5E3A0D] underline decoration-[#B87314] decoration-wavy decoration-2 underline-offset-[11px] hover:bg-[#DEAB65]/42';
-                  } else if (fb.status === 'missed') {
-                    wordToneClass =
-                      'rounded-md bg-[#B54534]/14 text-[#8F2418] underline decoration-[#B54534] decoration-2 underline-offset-[11px] hover:bg-[#B54534]/22';
-                  }
-                } else if (isSkippedLive) {
-                  wordToneClass = 'opacity-55 underline decoration-[#B54534]/60 decoration-dotted';
+                // Authoritative post-take calibrated status takes priority; falls back to live settled status while reciting
+                const effectiveStatus: LiveWordMatchStatus | undefined = fb
+                  ? fb.status
+                  : liveStatus ?? (isSkippedLive ? 'missed' : undefined);
+
+                const isFirstWordAnchor = tok.wordIndex === 0;
+                const isHinted = hintedKeys.has(wKey);
+                const isRevealedByRecite =
+                  revealedKeys.has(wKey) || Boolean(liveStatus) || Boolean(fb);
+                const isMasked =
+                  hifdhMode &&
+                  !isRevealedByRecite &&
+                  !isHinted &&
+                  (!isFirstWordAnchor || hiddenAnchorAyahs.has(verse.ayah));
+
+                const isPausePrompt = hifdhMode && isMasked && pausePromptWordKey === wKey;
+
+                let toneClass = 'hover:bg-black/5 dark:hover:bg-white/8';
+                if (isMasked) {
+                  toneClass = isPausePrompt
+                    ? 'hifdh-mask-pill hifdh-pause-prompt'
+                    : 'hifdh-mask-pill';
+                } else if (isHinted && (!fb || fb.status === 'matched')) {
+                  toneClass =
+                    'rounded-md text-[#1D4ED8] underline decoration-[#3B82F6]/60 decoration-2 underline-offset-[10px] dark:text-[#93C5FD] dark:decoration-[#60A5FA]/70';
+                } else if (effectiveStatus === 'matched') {
+                  toneClass =
+                    'text-[#14533B] dark:text-[#86EFAC] hover:bg-[#10B981]/10';
+                } else if (effectiveStatus === 'warning') {
+                  toneClass =
+                    'rounded-md bg-[#F59E0B]/16 text-[#92400E] underline decoration-[#D97706] decoration-wavy decoration-2 underline-offset-[10px] dark:bg-[#F59E0B]/20 dark:text-[#FCD34D] dark:decoration-[#FBBF24]';
+                } else if (effectiveStatus === 'missed') {
+                  toneClass =
+                    'rounded-md bg-[#EF4444]/14 text-[#991B1B] underline decoration-[#DC2626] decoration-2 underline-offset-[10px] dark:bg-[#EF4444]/22 dark:text-[#FCA5A5] dark:decoration-[#F87171]';
                 }
 
                 return (
@@ -323,30 +372,64 @@ export function MushafCapsuleStage({
                         else wordRefs.current.delete(wKey);
                       }}
                       data-word-key={wKey}
+                      data-masked={isMasked ? 'true' : 'false'}
+                      data-hinted={isHinted ? 'true' : 'false'}
+                      data-status={effectiveStatus ?? 'none'}
+                      data-pause-prompt={isPausePrompt ? 'true' : 'false'}
+                      onPointerDown={() => {
+                        if (!hifdhMode || !isFirstWordAnchor) return;
+                        longPressFiredRef.current = false;
+                        cancelLongPress();
+                        longPressTimerRef.current = window.setTimeout(() => {
+                          longPressFiredRef.current = true;
+                          onToggleAnchorHidden(verse.ayah);
+                        }, 500);
+                      }}
+                      onPointerUp={cancelLongPress}
+                      onPointerLeave={cancelLongPress}
+                      onPointerCancel={cancelLongPress}
                       onClick={() => {
+                        if (longPressFiredRef.current) {
+                          longPressFiredRef.current = false;
+                          return;
+                        }
+                        if (isMasked) {
+                          onPeekWord(wKey);
+                          return;
+                        }
                         if (fb) {
                           setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
-                        } else {
-                          onSelectAyah(verse.ayah);
-                          onSelectManualWord(verse.ayah, tok.wordIndex!);
+                          return;
                         }
+                        if (liveStatus && liveStatus !== 'matched') {
+                          setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
+                          return;
+                        }
+                        onSelectAyah(verse.ayah);
+                        onSelectManualWord(verse.ayah, tok.wordIndex!);
                       }}
                       aria-label={
-                        fb
-                          ? `${tok.text} — ${
-                              fb.status === 'matched'
-                                ? 'متطابقة'
-                                : fb.status === 'warning'
-                                  ? 'تنبيه تجويد أو تشكيل'
-                                  : 'موضع للمراجعة أو التخطي'
-                            }`
-                          : `${tok.text} — الآية ${verse.ayah}`
+                        isMasked
+                          ? `كلمة مخفية — اضغط لإظهار التلميح (آية ${verse.ayah})`
+                          : isHinted
+                            ? `${tok.text} — كُشفت عبر تلميح`
+                            : effectiveStatus === 'matched'
+                              ? `${tok.text} — متطابقة`
+                              : effectiveStatus === 'warning'
+                                ? `${tok.text} — تنبيه تجويد أو تشكيل`
+                                : effectiveStatus === 'missed'
+                                  ? `${tok.text} — موضع للمراجعة أو التخطي`
+                                  : `${tok.text} — الآية ${verse.ayah}`
                       }
-                      className={`relative inline-block cursor-pointer rounded-md px-1.5 py-0.5 font-inherit leading-[1.38] align-baseline transition-colors focus-visible:outline-2 focus-visible:outline-[#8C5A2B] ${wordToneClass} ${
-                        isActiveWord ? 'font-normal text-[#1C1917]' : ''
-                      }`}
+                      className={`relative inline-block cursor-pointer rounded-md px-1.5 py-0.5 align-baseline font-inherit leading-[1.36] transition-colors focus-visible:outline-2 focus-visible:outline-[#63b3ff] ${toneClass}`}
                     >
-                      {tok.text}
+                      <span
+                        className={`transition-opacity duration-150 ease-out ${
+                          isMasked ? 'select-none opacity-0' : 'opacity-100'
+                        }`}
+                      >
+                        {tok.text}
+                      </span>
                     </button>{' '}
                   </span>
                 );
@@ -356,9 +439,7 @@ export function MushafCapsuleStage({
                 <span
                   key={verse.key}
                   data-ayah-number={verse.ayah}
-                  className={`inline rounded-xl px-1 py-0.5 transition-colors ${
-                    isAyahSelected && showAllSurah ? 'bg-[#DEAB65]/12' : ''
-                  }`}
+                  className="inline"
                 >
                   {parsed.tokens.slice(0, Math.max(0, lastIdx)).map((tok, tIdx) => renderToken(tok, tIdx))}
                   {lastIdx >= 0 ? (
@@ -375,115 +456,115 @@ export function MushafCapsuleStage({
           </div>
         )}
 
-        <p className="mt-5 border-t border-[#8C5A2B]/20 pt-3 text-center text-xs text-[#6B4E2E]">
-          الرسم العثماني الأصلي: مجمع الملك فهد لطباعة المصحف الشريف (رواية حفص عن عاصم · الإصدار ١٨)
+        <p className="mt-10 text-center text-[11px] text-[#6B655B]/75 dark:text-white/35">
+          الرسم العثماني: مجمع الملك فهد لطباعة المصحف الشريف (حفص عن عاصم · الإصدار ١٨)
         </p>
       </div>
 
-      {/* Educational Clickable Word Feedback Popover */}
-      {activeFeedbackItem && (
+      {/* Clickable Educational Feedback Popover (anchored cleanly above the bottom capsule) */}
+      {(activeFeedbackItem || liveStatusOfPopover) && activePopoverKey && (
         <div
           role="dialog"
-          aria-label="تفاصيل تقييم الكلمة المعاير"
-          className="mt-3 rounded-xl border border-[#8C5A2B]/40 bg-[#FBF3E6] p-4 text-[#1C1917] shadow-lg"
+          aria-label="تفاصيل تقييم الكلمة"
+          className="fixed inset-x-4 bottom-24 z-30 mx-auto max-w-md rounded-2xl border border-black/10 bg-[#FAF7F2] p-4 text-[#141413] shadow-2xl dark:border-white/14 dark:bg-[#141416] dark:text-[#F5F2EA]"
         >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex items-center gap-2">
-              {activeFeedbackItem.status === 'matched' && (
-                <CheckCircle2 className="h-5 w-5 shrink-0 text-[#1B7A54]" />
-              )}
-              {activeFeedbackItem.status === 'warning' && (
-                <AlertTriangle className="h-5 w-5 shrink-0 text-[#B87314]" />
-              )}
-              {activeFeedbackItem.status === 'missed' && (
-                <XCircle className="h-5 w-5 shrink-0 text-[#B54534]" />
-              )}
-              <div>
-                <h3 className="text-sm font-bold">
-                  {activeFeedbackItem.status === 'matched'
-                    ? 'نطق متطابق وفق القراءة المعايرة'
-                    : activeFeedbackItem.status === 'warning'
-                      ? 'تنبيه تجويد أو تشكيل (آلي)'
-                      : 'موضع للمراجعة أو التخطي'}
-                </h3>
-                <p className="text-xs text-[#6B4E2E]">
-                  الآية {toArabicIndic(activeFeedbackItem.ayah)} · الكلمة{' '}
-                  {toArabicIndic(activeFeedbackItem.displayWordIndex + 1)}
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setActivePopoverKey(null)}
-              aria-label="إغلاق تفاصيل الكلمة"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#8C5A2B]/25 text-[#6B4E2E] hover:bg-[#EFE7D8]"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          {activeFeedbackItem.notes.length > 0 ? (
-            <ul className="mt-3 space-y-2">
-              {activeFeedbackItem.notes.map((n, idx) => (
-                <li
-                  key={idx}
-                  className="rounded-lg border border-[#8C5A2B]/20 bg-[#EFE7D8]/65 px-3 py-2 text-xs leading-relaxed"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#5E3A0D]">
-                    <span>{n.titleAr}</span>
-                    {n.unverified && (
-                      <span className="text-[11px] font-normal text-[#8C5A2B]">
-                        فحص تجريبي غير متحقق منه بعد
-                      </span>
-                    )}
+          {(() => {
+            const status = activeFeedbackItem?.status ?? liveStatusOfPopover ?? 'matched';
+            const [ayahStr, wordStr] = activePopoverKey.split(':');
+            const ayahNum = Number(ayahStr);
+            const wordIdx = Number(wordStr);
+            return (
+              <>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    {status === 'matched' && <CheckCircle2 className="h-5 w-5 shrink-0 text-[#10B981]" />}
+                    {status === 'warning' && <AlertTriangle className="h-5 w-5 shrink-0 text-[#F59E0B]" />}
+                    {status === 'missed' && <XCircle className="h-5 w-5 shrink-0 text-[#EF4444]" />}
+                    <div>
+                      <h3 className="text-sm font-bold">
+                        {status === 'matched'
+                          ? 'نطق متطابق'
+                          : status === 'warning'
+                            ? 'تنبيه نطق أو تجويد (آلي)'
+                            : 'موضع للمراجعة أو التخطي'}
+                      </h3>
+                      <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                        الآية {toArabicIndic(ayahNum)} · الكلمة {toArabicIndic(wordIdx + 1)}
+                        {!activeFeedbackItem && ' · تتبع مباشر'}
+                      </p>
+                    </div>
                   </div>
-                  <p className="mt-1 text-[#2E251B]">{n.detailAr}</p>
-                  {n.ruleCategory && (
+                  <button
+                    type="button"
+                    onClick={() => setActivePopoverKey(null)}
+                    aria-label="إغلاق تفاصيل الكلمة"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#6B655B] hover:bg-black/6 dark:text-white/60 dark:hover:bg-white/10"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                {activeFeedbackItem && activeFeedbackItem.notes.length > 0 ? (
+                  <ul className="mt-2.5 space-y-1.5">
+                    {activeFeedbackItem.notes.map((n, idx) => (
+                      <li
+                        key={idx}
+                        className="rounded-xl bg-black/4 px-3 py-2 text-xs leading-relaxed dark:bg-white/6"
+                      >
+                        <div className="font-semibold">{n.titleAr}</div>
+                        <p className="mt-0.5 text-[#4A463E] dark:text-white/70">{n.detailAr}</p>
+                        {n.ruleCategory && (
+                          <button
+                            type="button"
+                            onClick={onOpenRules}
+                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#1D4ED8] underline dark:text-[#93C5FD]"
+                          >
+                            <BookOpen className="h-3.5 w-3.5" />
+                            <span>موضع القاعدة في كتب التجويد</span>
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : !activeFeedbackItem ? (
+                  <p className="mt-2 text-xs text-[#4A463E] dark:text-white/70">
+                    تم رصد اختلاف صوتي لحظي أثناء التتبع؛ يُعتمد التقييم المعاير النهائي فور إيقاف التلاوة.
+                  </p>
+                ) : (
+                  <p className="mt-2 text-xs text-[#4A463E] dark:text-white/70">
+                    لم تُسجَّل ملاحظات تجويد أو تشكيل في هذه الكلمة ضمن مستوى الدقة المحدد.
+                  </p>
+                )}
+
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActivePopoverKey(null);
+                      onRetryFromWord(ayahNum, wordIdx);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#141416] px-3.5 py-1.5 text-xs font-semibold text-white dark:bg-white dark:text-[#141416]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>إعادة من هنا</span>
+                  </button>
+                  {ayahNum < totalVersesCount && (
                     <button
                       type="button"
-                      onClick={onOpenRules}
-                      className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-[#0C332E] underline"
+                      onClick={() => {
+                        setActivePopoverKey(null);
+                        onSkipToNextAyah(ayahNum + 1);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3.5 py-1.5 text-xs font-medium text-[#4A463E] dark:border-white/15 dark:text-white/80"
                     >
-                      <BookOpen className="h-3.5 w-3.5" />
-                      <span>موضع القاعدة في كتب التجويد</span>
+                      <SkipForward className="h-3.5 w-3.5" />
+                      <span>الآية {toArabicIndic(ayahNum + 1)}</span>
                     </button>
                   )}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="mt-2.5 text-xs text-[#2E251B]">
-              لم تُسجَّل ملاحظات تجويد أو تشكيل في هذه الكلمة ضمن مستوى الدقة المحدد.
-            </p>
-          )}
-
-          <div className="mt-3 flex flex-wrap items-center gap-2.5 border-t border-[#8C5A2B]/20 pt-3">
-            <button
-              type="button"
-              onClick={() => {
-                setActivePopoverKey(null);
-                onRetryFromWord(activeFeedbackItem.ayah, activeFeedbackItem.displayWordIndex);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#06201D] px-3.5 py-2 text-xs font-semibold text-[#F3E9D6] transition-opacity hover:opacity-90"
-            >
-              <RotateCcw className="h-3.5 w-3.5 text-[#DEAB65]" />
-              <span>إعادة التلاوة من هنا</span>
-            </button>
-            {activeFeedbackItem.ayah < totalVersesCount && (
-              <button
-                type="button"
-                onClick={() => {
-                  setActivePopoverKey(null);
-                  onSkipToNextAyah(activeFeedbackItem.ayah + 1);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#8C5A2B]/40 bg-white/70 px-3.5 py-2 text-xs font-semibold text-[#5E3A0D] hover:bg-white"
-              >
-                <SkipForward className="h-3.5 w-3.5" />
-                <span>تخطي إلى الآية {toArabicIndic(activeFeedbackItem.ayah + 1)}</span>
-              </button>
-            )}
-          </div>
+                </div>
+              </>
+            );
+          })()}
         </div>
       )}
     </div>

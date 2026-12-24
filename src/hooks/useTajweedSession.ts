@@ -19,6 +19,7 @@ import {
   mapRefWordToDisplayWordIndex,
   tokenizeUthmaniAyah,
   type LiveAlignState,
+  type LiveWordMatchStatus,
   type PhonemeTimeline,
 } from '../engine/liveAligner';
 import { buildEngineInputFromReference } from '../engine/referenceAdapter';
@@ -118,6 +119,10 @@ export interface LiveTrackingSnapshot {
   subwordProgress: number;
   /** Skipped display word keys observed by live lookahead alignment. */
   skippedWordKeys: string[];
+  /** Real-time settled word statuses mapped to display word keys `${ayah}:${displayWordIndex}`. */
+  committedWords: Record<string, LiveWordMatchStatus>;
+  /** Timestamp (ms) of the last audio/token activity while listening. */
+  lastActivityAtMs: number;
   /** True when auto-reanchor jumped cleanly to repeat or another ayah. */
   reanchored: boolean;
   /** Ayahs touched in the active take. */
@@ -196,6 +201,8 @@ export function useTajweedSession() {
   const timelineRef = useRef<PhonemeTimeline | null>(null);
   const displayCountByAyahRef = useRef<Map<number, number>>(new Map());
   const refCountByAyahRef = useRef<Map<number, number>>(new Map());
+  const lastActivityAtRef = useRef<number>(0);
+  const lastTokenSignatureRef = useRef<string>('');
 
   const runOriginCheck = useCallback(async () => {
     const key = (import.meta.env.VITE_QURANLAB_KEY as string | undefined)?.trim();
@@ -614,12 +621,22 @@ export function useTajweedSession() {
       return `${aNum}:${mapRefWordToDisplayWordIndex(wNum, rc, dc)}`;
     });
 
+    const mappedCommitted: Record<string, LiveWordMatchStatus> = {};
+    for (const entry of Object.values(state.committedWords)) {
+      const rc = refCountByAyahRef.current.get(entry.ayah) ?? 1;
+      const dc = displayCountByAyahRef.current.get(entry.ayah) ?? rc;
+      const dIdx = mapRefWordToDisplayWordIndex(entry.wordIndex, rc, dc);
+      mappedCommitted[`${entry.ayah}:${dIdx}`] = entry.status;
+    }
+
     return {
       activeAyah: state.activeAyah,
       activeWordIndex: dispWordIdx,
       activeWordKey: `${state.activeAyah}:${dispWordIdx}`,
       subwordProgress: state.subwordProgress,
       skippedWordKeys: mappedSkipped,
+      committedWords: mappedCommitted,
+      lastActivityAtMs: lastActivityAtRef.current,
       reanchored: state.reanchored,
       visitedAyahs: state.visitedAyahs,
     };
@@ -668,6 +685,8 @@ export function useTajweedSession() {
           opts.startWordIndex ?? 0,
         );
         alignStateRef.current = initAlign;
+        lastActivityAtRef.current = Date.now();
+        lastTokenSignatureRef.current = '';
         setTracking(toDisplayTrackingSnapshot(initAlign));
 
         setListening(true);
@@ -692,6 +711,11 @@ export function useTajweedSession() {
         let latestText = '';
         for await (const chunk of session.chunks) {
           latestText = chunk.decoded.text;
+          const sig = `${chunk.decoded.settled}:${chunk.decoded.tokens.length}:${latestText.length}`;
+          if (sig !== lastTokenSignatureRef.current) {
+            lastTokenSignatureRef.current = sig;
+            lastActivityAtRef.current = Date.now();
+          }
           setHeardText(latestText);
           setSettledTokens(chunk.decoded.tokens.slice(0, chunk.decoded.settled));
           setPendingTokens(chunk.decoded.tokens.slice(chunk.decoded.settled));
@@ -780,6 +804,8 @@ export function useTajweedSession() {
       activeWordKey: `${ayah}:${wordIndex}`,
       subwordProgress: 0.16,
       skippedWordKeys: [],
+      committedWords: {},
+      lastActivityAtMs: 0,
       reanchored: false,
       visitedAyahs: [ayah],
     });
@@ -791,6 +817,16 @@ export function useTajweedSession() {
     setSettledTokens([]);
     setPendingTokens([]);
     setIsFinal(false);
+    setTracking((prev) =>
+      prev
+        ? {
+            ...prev,
+            skippedWordKeys: [],
+            committedWords: {},
+            reanchored: false,
+          }
+        : null,
+    );
   }, []);
 
   const stop = useCallback(async () => {

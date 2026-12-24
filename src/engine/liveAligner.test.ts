@@ -137,3 +137,22 @@ test('auto-reanchor detects repeating current ayah from start', () => {
   assert.equal(state.activeAyah, 1);
   assert.ok(state.activeWordIndex <= 2);
 });
+
+test('committedWords exposes instant live matched, warning, and missed statuses', () => {
+  let state = createInitialAlignState(SAMPLE_TIMELINE, 1, 0);
+  // Word 0 exact, Word 1 skipped, Word 2 with 1 substitution
+  const stream = [
+    4, 31, 14, 24, 32, // 1:0 exact
+    12, 99, 8, 24, 34, 25, 32, // 1:2 slight mismatch (~1/7 = 0.14 -> matched)
+  ].map((id, i) => makeTok(id, i));
+  state = alignStreamingTake(SAMPLE_TIMELINE, state, stream, stream.length);
+  assert.equal(state.committedWords['1:0']?.status, 'matched');
+  assert.equal(state.committedWords['1:1']?.status, 'missed');
+  assert.ok(state.committedWords['1:2'] !== undefined);
+
+  // Also test warning range (cost ~ 2/7 = 0.285 > 0.22)
+  let state2 = createInitialAlignState(SAMPLE_TIMELINE, 2, 0);
+  const noisy = [2, 99, 8, 99, 24, 5, 33].map((id, i) => makeTok(id, i));
+  state2 = alignStreamingTake(SAMPLE_TIMELINE, state2, noisy, noisy.length);
+  assert.equal(state2.committedWords['2:0']?.status, 'warning');
+});

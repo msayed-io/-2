@@ -87,6 +87,16 @@ export interface CleanPhonemeToken {
   lastMs: number;
 }
 
+export type LiveWordMatchStatus = 'matched' | 'warning' | 'missed';
+
+export interface LiveWordCommit {
+  wordKey: string;
+  ayah: number;
+  wordIndex: number;
+  normalizedCost: number;
+  status: LiveWordMatchStatus;
+}
+
 export interface LiveAlignState {
   /** Committed word index derived from settled tokens. */
   committedGlobalIdx: number;
@@ -103,6 +113,8 @@ export interface LiveAlignState {
   consumedSettledCount: number;
   /** Word keys skipped during forward lookahead jumps. */
   skippedWordKeys: string[];
+  /** Per-word real-time tracking outcomes committed from settled tokens. */
+  committedWords: Record<string, LiveWordCommit>;
   /** True if the last step auto-reanchored due to repeat or page jump. */
   reanchored: boolean;
   /** Ayahs touched during this take. */
@@ -333,6 +345,7 @@ export function createInitialAlignState(
     subwordProgress: 0.12,
     consumedSettledCount: 0,
     skippedWordKeys: [],
+    committedWords: {},
     reanchored: false,
     visitedAyahs: word ? [word.ayah] : [startAyah],
     ayahSpansMs: {},
@@ -378,6 +391,7 @@ export function alignStreamingTake(
   );
   let consumed = Math.min(prevState.consumedSettledCount, settledClean.length);
   const skipped = [...prevState.skippedWordKeys];
+  const committedWords: Record<string, LiveWordCommit> = { ...prevState.committedWords };
   const visited = [...prevState.visitedAyahs];
   const spans: Record<number, { startMs: number; endMs: number }> = {};
   for (const [k, v] of Object.entries(prevState.ayahSpansMs)) {
@@ -395,6 +409,7 @@ export function alignStreamingTake(
     // Search window: current word + up to 2 skipped words (+3 total window)
     let bestSkip = -1;
     let bestScore = Infinity;
+    let bestNormCost = Infinity;
     let bestConsumeLen = 0;
 
     const maxLookahead = Math.min(2, timeline.words.length - 1 - committedIdx);
@@ -411,6 +426,7 @@ export function alignStreamingTake(
 
       if (match.normalizedCost <= maxAllowedNorm && totalScore < bestScore) {
         bestScore = totalScore;
+        bestNormCost = match.normalizedCost;
         bestSkip = skip;
         bestConsumeLen = match.consumeLen;
       }
@@ -423,8 +439,22 @@ export function alignStreamingTake(
         if (!skipped.includes(skippedWord.wordKey)) {
           skipped.push(skippedWord.wordKey);
         }
+        committedWords[skippedWord.wordKey] = {
+          wordKey: skippedWord.wordKey,
+          ayah: skippedWord.ayah,
+          wordIndex: skippedWord.wordIndex,
+          normalizedCost: 1,
+          status: 'missed',
+        };
       }
       const matchedWord = timeline.words[committedIdx + bestSkip];
+      committedWords[matchedWord.wordKey] = {
+        wordKey: matchedWord.wordKey,
+        ayah: matchedWord.ayah,
+        wordIndex: matchedWord.wordIndex,
+        normalizedCost: bestNormCost,
+        status: bestNormCost <= 0.22 ? 'matched' : 'warning',
+      };
       const sliceStart = unread[0];
       const sliceEnd = unread[Math.min(unread.length - 1, bestConsumeLen - 1)];
       recordAyahTime(spans, visited, matchedWord.ayah, sliceStart.firstMs, sliceEnd.lastMs);
@@ -491,6 +521,23 @@ export function alignStreamingTake(
           bestAnchorConsume > anchorWord.canonicalLen + 1 && bestAnchorIdx + 1 < timeline.words.length
             ? 2
             : 1;
+        committedWords[anchorWord.wordKey] = {
+          wordKey: anchorWord.wordKey,
+          ayah: anchorWord.ayah,
+          wordIndex: anchorWord.wordIndex,
+          normalizedCost: Math.max(0, bestAnchorScore),
+          status: bestAnchorScore <= 0.22 ? 'matched' : 'warning',
+        };
+        if (advanceWords === 2 && bestAnchorIdx + 1 < timeline.words.length) {
+          const secondAnchor = timeline.words[bestAnchorIdx + 1];
+          committedWords[secondAnchor.wordKey] = {
+            wordKey: secondAnchor.wordKey,
+            ayah: secondAnchor.ayah,
+            wordIndex: secondAnchor.wordIndex,
+            normalizedCost: Math.max(0, bestAnchorScore),
+            status: bestAnchorScore <= 0.22 ? 'matched' : 'warning',
+          };
+        }
         const targetIdx = Math.min(timeline.words.length - 1, bestAnchorIdx + advanceWords);
         recordAyahTime(
           spans,
@@ -570,6 +617,7 @@ export function alignStreamingTake(
     subwordProgress: progress,
     consumedSettledCount: consumed,
     skippedWordKeys: skipped,
+    committedWords,
     reanchored,
     visitedAyahs: visited,
     ayahSpansMs: spans,

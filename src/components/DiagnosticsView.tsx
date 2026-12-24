@@ -22,31 +22,28 @@ export function DiagnosticsView({
   onRefresh,
 }: DiagnosticsViewProps) {
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display-kufi text-2xl font-bold text-[#8C5A2B] dark:text-[#DEAB65]">
+          <h2 className="text-base font-bold text-[#141413] dark:text-[#F5F2EA]">
             تشخيص الحزمة والخصوصية
-          </h1>
-          <p className="mt-1 text-sm text-[#6B4E2E] dark:text-[#C5D2C9]">
-            بيانات حية مباشرة من التقرير التشخيصي الرسمي لحزمة TajweedFormer SDK 4.
+          </h2>
+          <p className="mt-0.5 text-xs text-[#6B655B] dark:text-white/55">
+            بيانات حية من التقرير التشخيصي الرسمي لحزمة TajweedFormer SDK 4.
           </p>
         </div>
         <button
           type="button"
           onClick={onRefresh}
-          className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl border border-[#8C5A2B]/30 bg-[#FBF3E6] px-4 py-2 text-sm font-semibold text-[#5E3A0D] transition-colors hover:bg-[#EFE7D8] dark:border-[#DEAB65]/30 dark:bg-[#0C332E]/85 dark:text-[#DEAB65] dark:hover:bg-[#0C332E]"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/12 px-3.5 py-1.5 text-xs font-medium text-[#141413] hover:bg-black/5 dark:border-white/15 dark:text-white/85 dark:hover:bg-white/10"
         >
-          <RefreshCw className="h-4 w-4" />
+          <RefreshCw className="h-3.5 w-3.5" />
           <span>تحديث التقرير</span>
         </button>
       </div>
 
-      <section className="mt-6 rounded-[18px_18px_6px_6px] border border-[#8C5A2B]/25 bg-[#FBF3E6] p-6 dark:border-[#DEAB65]/25 dark:bg-[#0C332E]/85">
-        <h2 className="font-display-kufi text-base font-semibold text-[#8C5A2B] dark:text-[#DEAB65]">
-          حالة المحرك المحلي
-        </h2>
-        <dl className="mt-4 divide-y divide-[#8C5A2B]/15 text-sm dark:divide-[#DEAB65]/15">
+      <section className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
+        <dl className="divide-y divide-black/8 text-xs dark:divide-white/10">
           <Row label="إصدار الحزمة (SDK)" value={diagnosis?.sdk.version ?? '—'} mono />
           <Row label="أحدث إصدار متاح" value={diagnosis?.sdk.latest ?? '—'} mono />
           <Row
@@ -82,23 +79,15 @@ export function DiagnosticsView({
         </dl>
       </section>
 
-      <section className="mt-6 rounded-[18px_18px_6px_6px] border border-[#8C5A2B]/25 bg-[#FBF3E6] p-6 dark:border-[#DEAB65]/25 dark:bg-[#0C332E]/85">
-        <h2 className="font-display-kufi text-base font-semibold text-[#8C5A2B] dark:text-[#DEAB65]">
+      <section className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
+        <h3 className="text-xs font-bold text-[#141413] dark:text-[#F5F2EA]">
           محرك التقييم المعاير والترخيص (NPL-1.3)
-        </h2>
-        <ul className="mt-3 space-y-2 text-sm leading-relaxed text-[#5E3A0D] dark:text-[#E5D9C3]">
-          <li>
-            • يعمل المحرك محلياً على جهاز المتعلم داخل إطار مختبر القرآن، ولا تُرسل التسجيلات الصوتية إلى أي خادم إلا إذا وافق المتعلم بنفسه عبر نافذة الحزمة الرسمية.
-          </li>
-          <li>
-            • تُرسل إحصاءات استخدام مجهولة للعدد والمدة فقط (دون صوت أو نص أو أسماء أو معرفات أجهزة) للمساعدة في صيانة الخدمة المجانية.
-          </li>
-          <li>
-            • تم التحقق من محرك التقييم الموثّق عبر اختبارات الوحدة مقابل جميع المتجهات الرسمية المنشورة من مختبر القرآن (٢٩ من ٢٩ حالة متطابقة ضمن حدود الدقة المعتمدة).
-          </li>
-          <li>
-            • هذا التطبيق مجاني وغير ربحي وفق ترخيص NPL-1.3، ولا يعرض أي ميزة تعتمد على النموذج خلف اشتراك أو دفع، ولا يقدّم المخرجات كفتوى أو حكم شرعي.
-          </li>
+        </h3>
+        <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-[#4A463E] dark:text-white/65">
+          <li>• يعمل المحرك محلياً على جهاز المتعلم داخل إطار مختبر القرآن دون رفع الصوت إلا بموافقة صريحة.</li>
+          <li>• تُرسل إحصاءات استخدام مجهولة للعدد والمدة فقط لصيانة الخدمة المجانية.</li>
+          <li>• تم التحقق من محرك التقييم مقابل جميع المتجهات الرسمية المنشورة من مختبر القرآن (٢٩ من ٢٩ حالة).</li>
+          <li>• التطبيق مجاني وغير ربحي وفق ترخيص NPL-1.3، والملاحظات الآلية ليست فتوى أو حكماً شرعياً.</li>
         </ul>
       </section>
     </div>
@@ -107,10 +96,10 @@ export function DiagnosticsView({
 
 function Row({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-      <dt className="text-[#6B4E2E] dark:text-[#C5D2C9]">{label}</dt>
+    <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+      <dt className="text-[#6B655B] dark:text-white/55">{label}</dt>
       <dd
-        className={`text-[#1C1917] dark:text-[#F3E9D6] ${mono ? 'font-mono-tech text-xs' : 'font-medium'}`}
+        className={`text-[#141413] dark:text-[#F5F2EA] ${mono ? 'font-mono-tech text-[11px]' : 'font-medium'}`}
         dir={mono ? 'ltr' : 'rtl'}
       >
         {value}

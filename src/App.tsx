@@ -1,19 +1,46 @@
-import { useEffect, useState } from 'react';
-import { TopBar, type ActiveTab } from './components/TopBar';
-import { ReciteStage } from './components/ReciteStage';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  BookOpen,
+  ExternalLink,
+  Moon,
+  Play,
+  RotateCcw,
+  Sun,
+  X,
+} from 'lucide-react';
+import { BottomControlCapsule } from './components/BottomControlCapsule';
+import { DiagnosticsView } from './components/DiagnosticsView';
+import { HifdhSummaryCard } from './components/HifdhSummaryCard';
+import { MushafCapsuleStage } from './components/MushafCapsuleStage';
 import { SurahIndexView } from './components/SurahIndexView';
 import { TajweedRulesView } from './components/TajweedRulesView';
-import { DiagnosticsView } from './components/DiagnosticsView';
+import type { VoiceOrbState } from './components/VoiceOrb';
 import {
   loadChapters,
   loadSurahVerses,
   type AyahVerse,
   type ChapterMeta,
 } from './data/quranLoader';
+import {
+  buildHifdhSummary,
+  findNextHiddenWordKey,
+  PAUSE_PROMPT_MS,
+  shouldShowPausePrompt,
+  type HifdhSessionSummary,
+} from './engine/hifdh';
+import {
+  formatAyahCountAr,
+  PRESET_LABELS_AR,
+  toArabicIndic,
+} from './engine/labelsAr';
+import type { SitePreset } from './engine/types';
 import { useTajweedSession } from './hooks/useTajweedSession';
 
+type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings';
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('recite');
+  const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('murattal-theme');
@@ -30,6 +57,16 @@ export default function App() {
   const [verses, setVerses] = useState<AyahVerse[]>([]);
   const [versesLoading, setVersesLoading] = useState<boolean>(true);
 
+  // Hifdh / Memorization Mode state
+  const [hifdhMode, setHifdhMode] = useState<boolean>(false);
+  const [revealedKeys, setRevealedKeys] = useState<Set<string>>(() => new Set());
+  const [hintedKeys, setHintedKeys] = useState<Set<string>>(() => new Set());
+  const [hiddenAnchorAyahs, setHiddenAnchorAyahs] = useState<Set<number>>(() => new Set());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [hifdhSummary, setHifdhSummary] = useState<HifdhSessionSummary | null>(null);
+  const [awaitingHifdhSummary, setAwaitingHifdhSummary] = useState<boolean>(false);
+
+  const prevListeningRef = useRef<boolean>(false);
   const sdk = useTajweedSession();
 
   useEffect(() => {
@@ -47,12 +84,9 @@ export default function App() {
     let active = true;
     loadChapters()
       .then((list) => {
-        if (!active) return;
-        setChapters(list);
+        if (active) setChapters(list);
       })
-      .catch(() => {
-        // leave empty on error
-      });
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -77,14 +111,122 @@ export default function App() {
     };
   }, [selectedSurah]);
 
+  // Sync revealedKeys continuously from settled liveAligner words while listening
+  useEffect(() => {
+    const committed = sdk.tracking?.committedWords;
+    if (!committed) return;
+    const keys = Object.keys(committed);
+    if (keys.length === 0) return;
+    setRevealedKeys((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const k of keys) {
+        if (!next.has(k)) {
+          next.add(k);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [sdk.tracking?.committedWords]);
+
+  // Keep a lightweight clock running only while listening in Hifdh mode for 3.5s pause prompt
+  useEffect(() => {
+    if (!hifdhMode || !sdk.listening) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 400);
+    return () => window.clearInterval(id);
+  }, [hifdhMode, sdk.listening]);
+
+  // Track transition from listening -> stopped to display Hifdh Session Summary cleanly
+  useEffect(() => {
+    const wasListening = prevListeningRef.current;
+    prevListeningRef.current = sdk.listening;
+    if (wasListening && !sdk.listening && hifdhMode) {
+      setAwaitingHifdhSummary(true);
+    }
+  }, [hifdhMode, sdk.listening]);
+
+  useEffect(() => {
+    if (!awaitingHifdhSummary || sdk.evaluating) return;
+    setAwaitingHifdhSummary(false);
+    const summary = buildHifdhSummary({
+      verses,
+      visitedAyahs: sdk.tracking?.visitedAyahs ?? [selectedAyah],
+      revealedKeys,
+      hintedKeys,
+      wordFeedbackByKey: sdk.wordFeedbackState.byWordKey,
+    });
+    if (summary.totalEvaluatedWords > 0) {
+      setHifdhSummary(summary);
+    }
+  }, [
+    awaitingHifdhSummary,
+    hintedKeys,
+    revealedKeys,
+    sdk.evaluating,
+    sdk.tracking?.visitedAyahs,
+    sdk.wordFeedbackState.byWordKey,
+    selectedAyah,
+    verses,
+  ]);
+
   const currentChapter = chapters.find((c) => c.id === selectedSurah) ?? null;
+  const activeDisplayAyah = sdk.tracking?.activeAyah ?? selectedAyah;
+
+  const orbState: VoiceOrbState = sdk.listening
+    ? 'listen'
+    : sdk.evaluating || sdk.status === 'loading'
+      ? 'think'
+      : 'idle';
+
+  const pausePromptWordKey = useMemo(() => {
+    const show = shouldShowPausePrompt({
+      hifdhMode,
+      listening: sdk.listening,
+      lastActivityAtMs: sdk.tracking?.lastActivityAtMs ?? 0,
+      nowMs,
+      thresholdMs: PAUSE_PROMPT_MS,
+    });
+    if (!show) return null;
+    return findNextHiddenWordKey({
+      verses,
+      startAyah: selectedAyah,
+      activeAyah: sdk.tracking?.activeAyah ?? selectedAyah,
+      activeWordIndex: sdk.tracking?.activeWordIndex ?? 0,
+      revealedKeys,
+      hintedKeys,
+      hiddenAnchorAyahs,
+    });
+  }, [
+    hiddenAnchorAyahs,
+    hifdhMode,
+    hintedKeys,
+    nowMs,
+    revealedKeys,
+    sdk.listening,
+    sdk.tracking?.activeAyah,
+    sdk.tracking?.activeWordIndex,
+    sdk.tracking?.lastActivityAtMs,
+    selectedAyah,
+    verses,
+  ]);
+
+  const resetHifdhSession = useCallback(() => {
+    setRevealedKeys(new Set());
+    setHintedKeys(new Set());
+    setHifdhSummary(null);
+    setAwaitingHifdhSummary(false);
+  }, []);
 
   const handleSelectSurah = (id: number) => {
     sdk.clearFeedback();
+    resetHifdhSession();
+    setHiddenAnchorAyahs(new Set());
     setSelectedSurah(id);
     setSelectedAyah(1);
     sdk.setManualCursor(1, 0);
-    setActiveTab('recite');
+    setActiveSheet('none');
   };
 
   const handleSelectAyah = (ayah: number) => {
@@ -94,101 +236,380 @@ export default function App() {
     }
   };
 
-  const handlePrimaryAction = () => {
-    if (sdk.listening) {
-      void sdk.stop();
-    } else {
-      setActiveTab('recite');
-      void sdk.startMic(selectedSurah, selectedAyah, verses);
-    }
+  const handleToggleHifdh = () => {
+    setHifdhMode((prev) => {
+      const next = !prev;
+      if (next) {
+        resetHifdhSession();
+      } else {
+        setHifdhSummary(null);
+      }
+      return next;
+    });
   };
 
-  return (
-    <div className="flex min-h-screen flex-col text-[#1C1917] dark:text-[#F3E9D6]">
-      <TopBar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        listening={sdk.listening}
-        onPrimaryAction={handlePrimaryAction}
-        disabled={sdk.status === 'loading'}
-      />
+  const handlePeekWord = useCallback((wordKey: string) => {
+    setHintedKeys((prev) => {
+      const next = new Set(prev);
+      next.add(wordKey);
+      return next;
+    });
+  }, []);
 
-      <main className="flex-1">
-        {activeTab === 'recite' && (
-          <ReciteStage
-            chapter={currentChapter}
-            verses={verses}
-            versesLoading={versesLoading}
-            selectedAyah={selectedAyah}
-            onSelectAyah={handleSelectAyah}
-            onOpenSurahs={() => setActiveTab('surahs')}
-            onOpenRules={() => setActiveTab('rules')}
-            darkMode={darkMode}
-            onToggleDarkMode={() => setDarkMode((prev) => !prev)}
-            sdkStatus={sdk.status}
-            loadingLabel={sdk.loadingLabel}
-            downloadProgress={sdk.downloadProgress}
-            error={sdk.error}
-            listening={sdk.listening}
-            activeSource={sdk.activeSource}
-            evaluating={sdk.evaluating}
-            heardText={sdk.heardText}
-            settledTokens={sdk.settledTokens}
-            pendingTokens={sdk.pendingTokens}
-            isFinal={sdk.isFinal}
-            tracking={sdk.tracking}
-            wordFeedbackState={sdk.wordFeedbackState}
-            sampleClips={sdk.sampleClips}
-            lastTake={sdk.lastTake}
-            sampleAutoResult={sdk.sampleAutoResult}
-            preset={sdk.preset}
-            onChangePreset={sdk.setPreset}
-            optInUnverified={sdk.optInUnverified}
-            onToggleOptInUnverified={sdk.setOptInUnverified}
-            onSelectManualWord={(ayah, wordIndex) => sdk.setManualCursor(ayah, wordIndex)}
-            onStartMic={(startAyah, startWordIndex) =>
-              void sdk.startMic(
-                selectedSurah,
-                startAyah ?? selectedAyah,
-                verses,
-                startWordIndex ?? 0,
-              )
-            }
-            onPlaySample={(clip) =>
-              void sdk.playSampleClip(selectedSurah, selectedAyah, clip, verses)
-            }
-            onStop={() => void sdk.stop()}
-            onRetryInit={() => void sdk.retryInit()}
-            onClearFeedback={sdk.clearFeedback}
-          />
+  const handleToggleAnchorHidden = useCallback((ayah: number) => {
+    setHiddenAnchorAyahs((prev) => {
+      const next = new Set(prev);
+      if (next.has(ayah)) next.delete(ayah);
+      else next.add(ayah);
+      return next;
+    });
+  }, []);
+
+  const handleOrbClick = () => {
+    if (sdk.listening) {
+      void sdk.stop();
+      return;
+    }
+    if (sdk.evaluating || sdk.status === 'loading') return;
+    const startWord =
+      sdk.tracking?.activeAyah === selectedAyah ? sdk.tracking.activeWordIndex : 0;
+    void sdk.startMic(selectedSurah, selectedAyah, verses, startWord);
+  };
+
+  const handleRetryHifdh = () => {
+    sdk.clearFeedback();
+    resetHifdhSession();
+    setSelectedAyah(1);
+    sdk.setManualCursor(1, 0);
+    void sdk.startMic(selectedSurah, 1, verses, 0);
+  };
+
+  const progressPct =
+    sdk.downloadProgress && sdk.downloadProgress.total > 0
+      ? Math.min(100, Math.round((sdk.downloadProgress.done / sdk.downloadProgress.total) * 100))
+      : null;
+
+  return (
+    <div className="relative h-dvh w-full overflow-hidden bg-[#FBF8F1] text-[#141413] dark:bg-black dark:text-[#F5F2EA]">
+      {/* Minimal Single-Row Floating Header (matches video: Surah + Ayah info on right, Page badge on left) */}
+      <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between bg-linear-to-b from-[#FBF8F1]/95 via-[#FBF8F1]/80 to-transparent px-4 pt-3.5 pb-6 sm:px-7 dark:from-black/95 dark:via-black/80 dark:to-transparent">
+        <button
+          type="button"
+          onClick={() => setActiveSheet('surahs')}
+          className="pointer-events-auto text-right transition-opacity hover:opacity-80"
+        >
+          <div className="text-base font-bold leading-tight text-[#141413] dark:text-[#F5F2EA]">
+            {currentChapter ? currentChapter.nameArabic : 'مُرتَّل'}
+          </div>
+          <div className="tabular-nums mt-0.5 text-[11px] text-[#6B655B] dark:text-white/55">
+            {currentChapter
+              ? `آية ${toArabicIndic(activeDisplayAyah)} من ${toArabicIndic(currentChapter.versesCount)} · ${formatAyahCountAr(currentChapter.versesCount)}`
+              : 'جارٍ التحميل...'}
+          </div>
+        </button>
+
+        <div className="pointer-events-auto flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setDarkMode((prev) => !prev)}
+            aria-label={darkMode ? 'تفعيل الوضع النهاري' : 'تفعيل الوضع الليلي'}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 dark:text-white/65 dark:hover:bg-white/10"
+          >
+            {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSheet('surahs')}
+            aria-label="رقم الصفحة — فتح فهرس السور"
+            className="tabular-nums rounded-full border border-black/10 bg-black/[0.04] px-3 py-1 text-xs font-semibold text-[#141413] dark:border-white/12 dark:bg-white/[0.06] dark:text-white/85"
+          >
+            {currentChapter ? toArabicIndic(currentChapter.pages[0]) : '—'}
+          </button>
+        </div>
+      </header>
+
+      {/* Full-Screen Distraction-Free Mushaf Stage */}
+      <main className="h-full w-full">
+        <MushafCapsuleStage
+          chapter={currentChapter}
+          verses={verses}
+          versesLoading={versesLoading}
+          selectedAyah={selectedAyah}
+          totalVersesCount={currentChapter?.versesCount ?? verses.length}
+          listening={sdk.listening}
+          tracking={sdk.tracking}
+          wordFeedbackByKey={sdk.wordFeedbackState.byWordKey}
+          hifdhMode={hifdhMode}
+          revealedKeys={revealedKeys}
+          hintedKeys={hintedKeys}
+          hiddenAnchorAyahs={hiddenAnchorAyahs}
+          pausePromptWordKey={pausePromptWordKey}
+          onSelectAyah={handleSelectAyah}
+          onSelectManualWord={(ayah, wordIndex) => sdk.setManualCursor(ayah, wordIndex)}
+          onPeekWord={handlePeekWord}
+          onToggleAnchorHidden={handleToggleAnchorHidden}
+          onSkipToNextAyah={(nextAyah) => {
+            sdk.clearFeedback();
+            setSelectedAyah(nextAyah);
+            sdk.setManualCursor(nextAyah, 0);
+          }}
+          onRetryFromWord={(ayah, wordIndex) => {
+            sdk.clearFeedback();
+            setSelectedAyah(ayah);
+            void sdk.startMic(selectedSurah, ayah, verses, wordIndex);
+          }}
+          onOpenRules={() => setActiveSheet('rules')}
+        />
+      </main>
+
+      {/* Transient Compact Status Pills (top-center so Mushaf text & bottom capsule remain clean) */}
+      <div className="pointer-events-none fixed inset-x-4 top-3.5 z-30 flex flex-col items-center gap-2">
+        {sdk.status === 'loading' && (
+          <div className="pointer-events-auto flex w-full max-w-xs items-center justify-between gap-3 rounded-full border border-black/10 bg-[#FAF7F2] px-4 py-1.5 text-[11px] text-[#4A463E] shadow-lg dark:border-white/14 dark:bg-[#141416] dark:text-white/80">
+            <span className="truncate">{sdk.loadingLabel}</span>
+            {progressPct !== null && (
+              <span className="tabular-nums shrink-0 font-semibold">{toArabicIndic(progressPct)}٪</span>
+            )}
+          </div>
         )}
 
-        {activeTab === 'surahs' && (
+        {sdk.tracking?.reanchored && (
+          <div className="rounded-full border border-[#3B82F6]/30 bg-[#141416] px-3.5 py-1 text-[11px] font-medium text-[#93C5FD] shadow">
+            تمت متابعة التلاوة عند الآية {toArabicIndic(sdk.tracking.activeAyah)}
+          </div>
+        )}
+      </div>
+
+      {/* Dev-only sample test proof pill (cornered cleanly away from the Mushaf banner) */}
+      {import.meta.env.DEV && sdk.sampleAutoResult && (
+        <div
+          data-testid="ql-sample-output"
+          className="fixed bottom-24 left-4 z-20 hidden max-w-xs rounded-xl border border-black/10 bg-[#FAF7F2] px-3 py-2 text-[11px] text-[#141413] shadow-lg sm:block dark:border-white/12 dark:bg-[#141416] dark:text-white/85"
+        >
+          <div className="font-semibold text-[#10B981] dark:text-[#6ef3d6]">
+            فحص عيّنة ({sdk.sampleAutoResult.clipName})
+          </div>
+          <p className="mt-0.5 truncate">{sdk.sampleAutoResult.text}</p>
+        </div>
+      )}
+
+      {/* SDK Error Alert (cleanly above bottom capsule only on real errors) */}
+      {sdk.error && (
+        <div className="pointer-events-none fixed inset-x-4 bottom-24 z-30 flex justify-center">
+          <div
+            role="alert"
+            className="pointer-events-auto flex w-full max-w-md flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#EF4444]/35 bg-[#FAF7F2] px-4 py-2.5 text-xs text-[#991B1B] shadow-xl dark:border-[#F87171]/35 dark:bg-[#1A1212] dark:text-[#FCA5A5]"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <p className="font-medium leading-snug">{sdk.error.message}</p>
+                {sdk.error.code && (
+                  <p className="font-mono-tech mt-0.5 text-[10px] opacity-80">
+                    {sdk.error.code}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {sdk.error.isEmbeddedBlock && typeof window !== 'undefined' && (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-full bg-[#141416] px-2.5 py-1 text-[11px] font-medium text-white dark:bg-white dark:text-[#141416]"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>فتح مستقل</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => void sdk.retryInit()}
+                className="inline-flex items-center gap-1 rounded-full border border-current/30 px-2.5 py-1 text-[11px] font-medium"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>إعادة</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sleek Matte Bottom Control Capsule (Exact VoiceOrb + Icon-only Eye/EyeOff Hifdh toggle) */}
+      <BottomControlCapsule
+        orbState={orbState}
+        activeSource={sdk.activeSource}
+        disabled={sdk.status === 'loading'}
+        hifdhMode={hifdhMode}
+        canPrevAyah={Boolean(currentChapter && selectedAyah > 1 && !sdk.listening)}
+        canNextAyah={Boolean(
+          currentChapter && selectedAyah < currentChapter.versesCount && !sdk.listening,
+        )}
+        onOrbClick={handleOrbClick}
+        onToggleHifdh={handleToggleHifdh}
+        onPrevAyah={() => handleSelectAyah(Math.max(1, selectedAyah - 1))}
+        onNextAyah={() =>
+          handleSelectAyah(Math.min(currentChapter?.versesCount ?? selectedAyah, selectedAyah + 1))
+        }
+        onOpenSurahs={() => setActiveSheet('surahs')}
+        onOpenSettings={() => setActiveSheet('settings')}
+      />
+
+      {/* Hifdh Session Summary Card */}
+      {hifdhSummary && (
+        <HifdhSummaryCard
+          summary={hifdhSummary}
+          onRetry={handleRetryHifdh}
+          onClose={() => setHifdhSummary(null)}
+        />
+      )}
+
+      {/* Surah Index Sheet */}
+      {activeSheet === 'surahs' && (
+        <SheetOverlay title="فهرس السور" onClose={() => setActiveSheet('none')}>
           <SurahIndexView
             chapters={chapters}
             selectedSurah={selectedSurah}
             onSelectSurah={handleSelectSurah}
           />
-        )}
+        </SheetOverlay>
+      )}
 
-        {activeTab === 'rules' && <TajweedRulesView />}
+      {/* Tajweed Rules Sheet */}
+      {activeSheet === 'rules' && (
+        <SheetOverlay title="مراجع أحكام التجويد" onClose={() => setActiveSheet('none')}>
+          <TajweedRulesView />
+        </SheetOverlay>
+      )}
 
-        {activeTab === 'diagnostics' && (
-          <DiagnosticsView
-            diagnosis={sdk.diagnosis}
-            originCheck={sdk.originCheck}
-            modelInfo={sdk.modelInfo}
-            onRefresh={() => void sdk.refreshDiagnosis()}
-          />
-        )}
-      </main>
+      {/* Settings & Diagnostics Sheet */}
+      {activeSheet === 'settings' && (
+        <SheetOverlay title="الإعدادات والتشخيص" onClose={() => setActiveSheet('none')}>
+          <div className="mx-auto max-w-2xl space-y-6 px-4 py-6 sm:px-6">
+            {/* Quick Controls */}
+            <section className="space-y-4 rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold">دقة التقييم المعاير</h2>
+                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                    يُطبّق فوريّاً على الملاحظات والتنبيهات المسجّلة
+                  </p>
+                </div>
+                <select
+                  aria-label="مستوى الدقة"
+                  value={sdk.preset}
+                  onChange={(e) => sdk.setPreset(e.target.value as SitePreset)}
+                  className="rounded-full border border-black/12 bg-white px-3.5 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
+                >
+                  {(['strict', 'balanced', 'sensitive', 'very_sensitive'] as SitePreset[]).map(
+                    (p) => (
+                      <option key={p} value={p}>
+                        {PRESET_LABELS_AR[p].title}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </div>
 
-      <footer className="mt-10 border-t border-[#8C5A2B]/20 py-5 text-center text-xs text-[#6B4E2E] dark:border-[#DEAB65]/20 dark:text-[#A8BDB2]">
-        <div className="mx-auto max-w-5xl px-4 sm:px-6">
-          مُرتَّل · الرسم العثماني برواية حفص عن عاصم · التعرف الصوتي والتقييم المعاير عبر TajweedFormer
-          SDK 4 من مختبر القرآن (NPL-1.3)
-        </div>
-      </footer>
+              <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
+                <span>إظهار الفحوص غير المتحقق منها بعد</span>
+                <input
+                  type="checkbox"
+                  checked={sdk.optInUnverified}
+                  onChange={(e) => sdk.setOptInUnverified(e.target.checked)}
+                  className="h-4 w-4 accent-[#63b3ff]"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
+                <span>مراجع أحكام التجويد في الكتب</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveSheet('rules')}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/10"
+                >
+                  <BookOpen className="h-3.5 w-3.5" />
+                  <span>فتح المراجع</span>
+                </button>
+              </div>
+
+              {import.meta.env.DEV && sdk.sampleClips.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
+                  <span>تجربة مقطع صوتي تجريبي</span>
+                  <button
+                    type="button"
+                    disabled={sdk.listening || sdk.status !== 'ready'}
+                    onClick={() => {
+                      setActiveSheet('none');
+                      void sdk.playSampleClip(selectedSurah, selectedAyah, sdk.sampleClips[0], verses);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#141416] px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-45 dark:bg-white dark:text-[#141416]"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>تشغيل العيّنة</span>
+                  </button>
+                </div>
+              )}
+            </section>
+
+            {/* Heard Output Strip (if any) */}
+            {sdk.heardText && (
+              <section className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
+                <h2 className="text-xs font-semibold text-[#6B655B] dark:text-white/55">
+                  آخر ما سمعه النموذج
+                </h2>
+                <p
+                  data-testid="heard-output"
+                  className="mt-2 text-sm leading-relaxed text-[#141413] dark:text-[#F5F2EA]"
+                  dir="rtl"
+                >
+                  {sdk.heardText}
+                </p>
+              </section>
+            )}
+
+            <DiagnosticsView
+              diagnosis={sdk.diagnosis}
+              originCheck={sdk.originCheck}
+              modelInfo={sdk.modelInfo}
+              onRefresh={() => void sdk.refreshDiagnosis()}
+            />
+          </div>
+        </SheetOverlay>
+      )}
+    </div>
+  );
+}
+
+function SheetOverlay({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-50 flex flex-col bg-[#FBF8F1] text-[#141413] dark:bg-[#08080A] dark:text-[#F5F2EA]"
+    >
+      <div className="flex shrink-0 items-center justify-between border-b border-black/8 px-4 py-3 sm:px-6 dark:border-white/10">
+        <span className="text-sm font-bold">{title}</span>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={`إغلاق ${title}`}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-full text-[#4A463E] hover:bg-black/6 dark:text-white/70 dark:hover:bg-white/10"
+        >
+          <X className="h-5 w-5" />
+        </button>
+      </div>
+      <div className="no-scrollbar flex-1 overflow-y-auto pb-10">{children}</div>
     </div>
   );
 }

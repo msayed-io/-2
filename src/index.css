@@ -14,61 +14,38 @@
   --font-display: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
   --font-ui: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, monospace;
-
-  /* Ayah Capsule Studio Palette */
-  --ink: #06201d;
-  --leaf: #0c332e;
-  --emerald-glow: #124a42;
-  --gold: #deab65;
-  --gold-light: #f0c987;
-  --gold-deep: #c8924a;
-  --paper: #f3e9d6;
-  --mushaf-frame: #efe7d8;
-  --mushaf-sheet: #fbf3e6;
-  --mushaf-border: #8c5a2b;
-  --mushaf-ink: #1c1917;
+  --orb-a: 0.74;
 }
 
 @layer base {
   html {
     font-family: var(--font-ui);
     direction: rtl;
-    background-color: #faf6ee;
-    color: #1c1917;
+    background-color: #fbf8f1;
+    color: #141413;
     scroll-behavior: smooth;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
   html.dark {
-    background-color: #06201d;
-    color: #f3e9d6;
+    background-color: #000000;
+    color: #f5f2ea;
   }
 
   body {
     margin: 0;
-    min-height: 100vh;
+    min-height: 100dvh;
     background-color: inherit;
     color: inherit;
-  }
-
-  html.dark body {
-    background: radial-gradient(1200px 700px at 30% 0, #124a42, #06201d 70%);
-    background-attachment: fixed;
+    overflow-x: clip;
   }
 
   button,
   a,
   input,
   select {
-    outline-color: #8c5a2b;
-  }
-
-  .dark button,
-  .dark a,
-  .dark input,
-  .dark select {
-    outline-color: #deab65;
+    outline-color: #63b3ff;
   }
 }
 
@@ -100,25 +77,16 @@
   display: none;
 }
 
-/* Ayah Capsule Floating Glass Lens */
+/* Floating Word-Tracking Capsule (matches video's crisp dark translucent lens) */
 .ayah-capsule-glass {
   position: absolute;
   top: 0;
   left: 0;
   pointer-events: none;
   border-radius: 9999px;
-  background: linear-gradient(
-    180deg,
-    rgba(255, 252, 244, 0.56) 0%,
-    rgba(251, 243, 230, 0.34) 55%,
-    rgba(222, 171, 101, 0.24) 100%
-  );
-  border: 1.5px solid rgba(140, 90, 43, 0.52);
-  box-shadow:
-    0 10px 26px rgba(70, 45, 15, 0.24),
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.9),
-    inset 0 -1px 0 rgba(140, 90, 43, 0.32);
-  backdrop-filter: blur(2.5px) saturate(1.12);
+  background: rgba(20, 20, 19, 0.08);
+  border: 1px solid rgba(20, 20, 19, 0.16);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
   transition:
     transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
     width 180ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -126,7 +94,15 @@
     opacity 180ms ease;
   will-change: transform, width, height, opacity;
   overflow: hidden;
-  z-index: 10;
+  z-index: 5;
+}
+
+.dark .ayah-capsule-glass {
+  background: rgba(255, 255, 255, 0.13);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .ayah-capsule-fill {
@@ -134,13 +110,20 @@
   inset: 0;
   background: linear-gradient(
     270deg,
-    rgba(222, 171, 101, 0.42) 0%,
-    rgba(240, 201, 135, 0.28) 70%,
-    rgba(222, 171, 101, 0.08) 100%
+    rgba(20, 20, 19, 0.09) 0%,
+    rgba(20, 20, 19, 0.03) 100%
   );
   transform-origin: right center;
   transition: transform 90ms linear;
   pointer-events: none;
+}
+
+.dark .ayah-capsule-fill {
+  background: linear-gradient(
+    270deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(110, 243, 214, 0.08) 100%
+  );
 }
 
 .ayah-capsule-ghost {
@@ -149,13 +132,149 @@
   left: 0;
   pointer-events: none;
   border-radius: 9999px;
-  border: 1px solid rgba(222, 171, 101, 0.45);
-  background: rgba(251, 243, 230, 0.35);
-  box-shadow: 0 6px 16px rgba(70, 45, 15, 0.14);
+  border: 1px solid rgba(20, 20, 19, 0.12);
+  background: rgba(20, 20, 19, 0.04);
   transition:
     opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  z-index: 9;
+  z-index: 4;
+}
+
+.dark .ayah-capsule-ghost {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+/* Exact Voice Orb Styles (ported faithfully from voice-orb_8669d56d.html) */
+.voice-orb {
+  position: relative;
+  display: block;
+  width: 64px;
+  height: 40px;
+  border: 0;
+  border-radius: 99px;
+  overflow: hidden;
+  cursor: pointer;
+  touch-action: none;
+  background: rgb(13 16 24 / var(--orb-a));
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  backdrop-filter: blur(18px) saturate(180%);
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.18),
+    0 0 0 1px rgb(0 0 0 / 0.35),
+    0 8px 24px rgb(0 0 0 / 0.3);
+  transition:
+    width 0.45s cubic-bezier(0.3, 1.35, 0.5, 1),
+    height 0.3s,
+    scale 0.15s,
+    box-shadow 0.3s;
+}
+
+.voice-orb:hover:not(:disabled) {
+  scale: 1.05;
+}
+
+.voice-orb:active:not(:disabled) {
+  scale: 0.96;
+}
+
+.voice-orb:focus-visible {
+  outline: 2px solid #63b3ff;
+  outline-offset: 4px;
+}
+
+.voice-orb[data-state="listen"] {
+  width: 172px;
+  height: 44px;
+  box-shadow:
+    inset 0 0 0 1px rgb(110 243 214 / 0.5),
+    0 0 0 1px rgb(0 0 0 / 0.35),
+    0 8px 30px rgb(50 140 255 / 0.4);
+}
+
+.voice-orb[data-state="think"] {
+  width: 136px;
+}
+
+.voice-orb-canvas {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 120px;
+  height: 32px;
+  translate: -50% -50%;
+  transition: margin 0.4s;
+  pointer-events: none;
+}
+
+.voice-orb[data-state="listen"] .voice-orb-canvas {
+  margin-left: -17px;
+}
+
+.voice-orb-stop {
+  position: absolute;
+  right: 7px;
+  top: 7px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  scale: 0.4;
+  transition: 0.3s;
+  pointer-events: none;
+}
+
+.voice-orb-stop::after {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: #0d1018;
+}
+
+.voice-orb[data-state="listen"] .voice-orb-stop {
+  opacity: 1;
+  scale: 1;
+}
+
+/* Calm 3.5s Pause Prompt pulse for Hifdh mode */
+@keyframes hifdh-pause-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(99, 179, 255, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(99, 179, 255, 0.55);
+  }
+}
+
+.hifdh-pause-prompt::before {
+  animation: hifdh-pause-pulse 1.6s ease-in-out infinite;
+}
+
+.hifdh-mask-pill::before {
+  content: "";
+  position: absolute;
+  inset: 14% 2px;
+  border-radius: 9999px;
+  background: rgba(20, 20, 19, 0.085);
+  transition: background-color 150ms ease;
+  pointer-events: none;
+}
+
+.hifdh-mask-pill:hover::before {
+  background: rgba(20, 20, 19, 0.14);
+}
+
+.dark .hifdh-mask-pill::before {
+  background: rgba(255, 255, 255, 0.11);
+}
+
+.dark .hifdh-mask-pill:hover::before {
+  background: rgba(255, 255, 255, 0.17);
 }
 
 @media (prefers-reduced-motion: reduce) {

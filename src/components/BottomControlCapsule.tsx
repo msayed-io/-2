@@ -1,0 +1,114 @@
+import { BookOpen, ChevronLeft, ChevronRight, Eye, EyeOff, SlidersHorizontal } from 'lucide-react';
+import { VoiceOrb, type VoiceOrbState } from './VoiceOrb';
+
+interface BottomControlCapsuleProps {
+  orbState: VoiceOrbState;
+  activeSource: 'mic' | 'clip' | null;
+  disabled?: boolean;
+  hifdhMode: boolean;
+  canPrevAyah: boolean;
+  canNextAyah: boolean;
+  onOrbClick: () => void;
+  onToggleHifdh: () => void;
+  onPrevAyah: () => void;
+  onNextAyah: () => void;
+  onOpenSurahs: () => void;
+  onOpenSettings: () => void;
+}
+
+/**
+ * Sleek classic rounded bottom capsule bar (solid matte charcoal/ivory without glassmorphism/glow
+ * on the outer bar) housing the exact VoiceOrb and an icon-only Eye/EyeOff Hifdh toggle beside it.
+ */
+export function BottomControlCapsule({
+  orbState,
+  activeSource,
+  disabled,
+  hifdhMode,
+  canPrevAyah,
+  canNextAyah,
+  onOrbClick,
+  onToggleHifdh,
+  onPrevAyah,
+  onNextAyah,
+  onOpenSurahs,
+  onOpenSettings,
+}: BottomControlCapsuleProps) {
+  return (
+    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+      <nav
+        aria-label="شريط التحكم السفلي"
+        data-testid="bottom-control-capsule"
+        className="pointer-events-auto inline-flex max-w-full items-center gap-2 rounded-full border border-black/10 bg-[#FAF7F2] px-2.5 py-2 shadow-[0_10px_30px_rgba(0,0,0,0.16)] dark:border-white/12 dark:bg-[#141416] dark:shadow-[0_14px_38px_rgba(0,0,0,0.65)]"
+      >
+        {/* Surah Index */}
+        <button
+          type="button"
+          onClick={onOpenSurahs}
+          aria-label="فهرس السور"
+          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 hover:text-[#141413] dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
+        >
+          <BookOpen className="h-[18px] w-[18px]" />
+        </button>
+
+        {/* Previous Ayah */}
+        <button
+          type="button"
+          disabled={!canPrevAyah}
+          onClick={onPrevAyah}
+          aria-label="الآية السابقة"
+          className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 hover:text-[#141413] disabled:opacity-30 sm:inline-flex dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
+        >
+          <ChevronRight className="h-[18px] w-[18px]" />
+        </button>
+
+        {/* Exact Voice Orb */}
+        <div className="shrink-0">
+          <VoiceOrb
+            state={orbState}
+            activeSource={activeSource}
+            disabled={disabled}
+            onClick={onOrbClick}
+          />
+        </div>
+
+        {/* Icon-Only Hifdh / Memorization Toggle directly beside the mic orb (zero text label) */}
+        <button
+          type="button"
+          data-testid="hifdh-toggle"
+          aria-pressed={hifdhMode}
+          aria-label={hifdhMode ? 'إظهار الكلمات (إيقاف وضع التسميع)' : 'إخفاء الكلمات (وضع التسميع والحفظ)'}
+          onClick={onToggleHifdh}
+          className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#63b3ff] ${
+            hifdhMode
+              ? 'bg-[#1C1917] text-[#F5F2EA] dark:bg-white dark:text-[#141416]'
+              : 'bg-black/5 text-[#4A463E] hover:bg-black/10 hover:text-[#141413] dark:bg-white/8 dark:text-white/75 dark:hover:bg-white/14 dark:hover:text-white'
+          }`}
+        >
+          {hifdhMode ? <EyeOff className="h-[18px] w-[18px]" /> : <Eye className="h-[18px] w-[18px]" />}
+        </button>
+
+        {/* Next Ayah */}
+        <button
+          type="button"
+          disabled={!canNextAyah}
+          onClick={onNextAyah}
+          aria-label="الآية التالية"
+          className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 hover:text-[#141413] disabled:opacity-30 sm:inline-flex dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
+        >
+          <ChevronLeft className="h-[18px] w-[18px]" />
+        </button>
+
+        {/* Settings / Tajweed / Diagnostics Drawer */}
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          aria-label="الإعدادات والتشخيص"
+          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 hover:text-[#141413] dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
+        >
+          <SlidersHorizontal className="h-[18px] w-[18px]" />
+        </button>
+      </nav>
+    </div>
+  );
+}

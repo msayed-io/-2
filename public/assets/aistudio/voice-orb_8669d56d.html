@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>أيقونة الصوت العائمة</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--a:.74}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{display:grid;place-items:center;overflow:hidden;font:14px 'IBM Plex Sans Arabic',system-ui,sans-serif}
+body[data-bg=dark]{background:repeating-linear-gradient(#15171c 0 18px,#2c313b 18px 24px,#15171c 24px 36px)}
+body[data-bg=light]{background:repeating-linear-gradient(#f7f8fa 0 18px,#c9ced8 18px 24px,#f7f8fa 24px 36px)}
+body[data-bg=color]{background:linear-gradient(120deg,#ff7a59,#ffd166 30%,#2ec4b6 65%,#5b5bd6)}
+
+/* الأيقونة: زجاج داكن بحد فاتح من جوه وحد غامق من برّه */
+.orb{position:relative;width:64px;height:40px;border:0;border-radius:99px;overflow:hidden;cursor:pointer;touch-action:none;
+  background:rgb(13 16 24/var(--a));
+  -webkit-backdrop-filter:blur(18px) saturate(180%);backdrop-filter:blur(18px) saturate(180%);
+  box-shadow:inset 0 0 0 1px rgb(255 255 255/.18),0 0 0 1px rgb(0 0 0/.35),0 8px 24px rgb(0 0 0/.3);
+  transition:width .45s cubic-bezier(.3,1.35,.5,1),height .3s,scale .15s,box-shadow .3s}
+.orb:hover{scale:1.05}
+.orb:active{scale:.96}
+.orb:focus-visible{outline:2px solid #63b3ff;outline-offset:4px}
+.orb[data-state=listen]{width:172px;height:44px;
+  box-shadow:inset 0 0 0 1px rgb(110 243 214/.5),0 0 0 1px rgb(0 0 0/.35),0 8px 30px rgb(50 140 255/.4)}
+.orb[data-state=think]{width:136px}
+canvas{position:absolute;left:50%;top:50%;width:120px;height:32px;translate:-50% -50%;transition:margin .4s}
+.orb[data-state=listen] canvas{margin-left:-17px}
+.stop{position:absolute;right:7px;top:7px;width:30px;height:30px;border-radius:50%;background:#fff;display:grid;place-items:center;opacity:0;scale:.4;transition:.3s}
+.stop::after{content:'';width:10px;height:10px;border-radius:3px;background:#0d1018}
+.orb[data-state=listen] .stop{opacity:1;scale:1}
+
+/* لوحة التجربة فقط */
+.panel{position:fixed;left:0;right:0;margin:auto;bottom:16px;width:min(94%,560px);display:flex;flex-wrap:wrap;gap:10px;justify-content:center;align-items:center;padding:12px;border-radius:14px;background:#11141b;color:#e8ebf2}
+.panel button{font:inherit;color:inherit;background:#242a36;border:0;border-radius:8px;padding:6px 12px;cursor:pointer}
+.panel button:hover{background:#343c4d}
+.panel label{display:flex;gap:8px;align-items:center}
+#note{width:100%;text-align:center;color:#9aa4b8;min-height:1.6em}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body data-bg="color">
+
+<button class="orb" id="orb" dir="ltr" data-state="idle" aria-label="ابدأ التسجيل">
+  <canvas aria-hidden="true"></canvas>
+  <span class="stop" aria-hidden="true"></span>
+</button>
+
+<div class="panel">
+  <div><button data-s="idle">جاهز</button> <button data-s="listen">بيسمع</button> <button data-s="think">بيعالج</button></div>
+  <div><button data-bg="dark">خلفية غامقة</button> <button data-bg="light">فاتحة</button> <button data-bg="color">ملونة</button></div>
+  <label>عتامة الزجاج <input type="range" min="35" max="95" value="74"></label>
+  <p id="note" role="status">دوس على الأيقونة للتسجيل، أو اسحبها لأي مكان</p>
+</div>
+
+<script>
+const $=s=>document.querySelector(s), orb=$('#orb'), cv=$('canvas'), g=cv.getContext('2d'), note=$('#note');
+const overlay=new URLSearchParams(location.search).has('overlay');
+const calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const N=21, MID=10, h=Array(N).fill(3), o=Array(N).fill(0);
+const dpr=devicePixelRatio||1;
+cv.width=120*dpr; cv.height=32*dpr; g.scale(dpr,dpr);
+const grad=g.createLinearGradient(0,0,120,0);
+grad.addColorStop(0,'#6ef3d6'); grad.addColorStop(.5,'#63b3ff'); grad.addColorStop(1,'#b69cff');
+let state='idle', session=0, raf=0, timer, stream, ac, an, data;
+
+function frame(ms){
+  const t=calm?0:ms/1000;
+  let moving=false;
+  an?.getByteFrequencyData(data);
+  g.clearRect(0,0,120,32);
+  g.fillStyle=state==='idle'?'#fff':grad;
+  for(let i=0;i<N;i++){
+    const d=Math.abs(i-MID);
+    let th=3, to=1;
+    if(state==='idle'){ if(d<3) th=[18,12,6][d]; else to=0; }
+    else if(state==='listen'){
+      const v=an ? (data[1+d*2]/255)**1.5
+                 : (.5+.5*Math.sin(t*9-d*.9))*(.6+.4*Math.sin(t*3.1+i*.7));
+      th=3+v*27*(1-d/13);
+    } else th=4+14*Math.max(0,Math.sin(t*7-i*.42))**2;
+    h[i]+=(th-h[i])*(th>h[i]?.38:.14);   // طلوع سريع ونزول ناعم
+    o[i]+=(to-o[i])*.18;
+    if(Math.abs(th-h[i])>.05||Math.abs(to-o[i])>.01) moving=true;
+    g.globalAlpha=o[i];
+    g.beginPath(); g.roundRect(3.5+i*5.5,16-h[i]/2,3,h[i],1.5); g.fill();
+  }
+  // الرسم بيقف في وضع الاستعداد علشان ما يستهلكش المعالج
+  raf=(state!=='idle'||moving)?requestAnimationFrame(frame):0;
+}
+const wake=()=>{ if(!raf) raf=requestAnimationFrame(frame); };
+
+async function startMic(id){
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({audio:true});
+    if(id!==session) return s.getTracks().forEach(t=>t.stop());
+    stream=s; ac=new AudioContext(); ac.resume(); an=ac.createAnalyser();
+    an.fftSize=256; an.smoothingTimeConstant=.6;
+    data=new Uint8Array(an.frequencyBinCount);
+    ac.createMediaStreamSource(s).connect(an);
+  }catch{
+    if(id===session) note.textContent='المايك مش متاح هنا، فالموجة دي حركة تجريبية';
+  }
+}
+function stopMic(){
+  stream?.getTracks().forEach(t=>t.stop()); ac?.close();
+  stream=ac=an=undefined;
+}
+
+// استخدم setState('idle' | 'listen' | 'think') من برنامجك
+const labels={idle:'ابدأ التسجيل',listen:'إيقاف التسجيل',think:'جاري المعالجة'};
+function setState(s){
+  if(s===state) return;
+  state=s; orb.dataset.state=s; orb.ariaLabel=labels[s];
+  clearTimeout(timer); stopMic(); session++; note.textContent='';
+  if(s==='listen') startMic(session);
+  if(s==='think') timer=setTimeout(()=>setState('idle'),1600); // محاكاة للمعالجة
+  wake();
+}
+
+let last=null, moved=false, x=0, y=0;
+orb.onpointerdown=e=>{ if(e.button) return; last=[e.screenX,e.screenY]; moved=false; orb.setPointerCapture(e.pointerId); };
+orb.onpointermove=e=>{
+  if(!last) return;
+  const dx=e.screenX-last[0], dy=e.screenY-last[1];
+  if(!moved&&Math.hypot(dx,dy)<4) return;
+  moved=true; last=[e.screenX,e.screenY];
+  if(overlay) window.moveBy(dx,dy);
+  else orb.style.translate=`${x+=dx}px ${y+=dy}px`;
+};
+orb.onpointerup=orb.onpointercancel=()=>last=null;
+orb.onclick=()=>{
+  if(moved){ moved=false; return; }
+  setState({idle:'listen',listen:'think',think:'idle'}[state]);
+};
+
+$('.panel').onclick=e=>{
+  const {s,bg}=e.target.dataset;
+  if(s) setState(s);
+  if(bg) document.body.dataset.bg=bg;
+};
+$('input').oninput=e=>document.documentElement.style.setProperty('--a',e.target.value/100);
+if(overlay){ delete document.body.dataset.bg; $('.panel').remove(); }
+wake();
+</script>
+</body>
+</html>

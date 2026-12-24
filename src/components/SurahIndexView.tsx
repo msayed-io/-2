@@ -31,31 +31,31 @@ export function SurahIndexView({
   }, [chapters, filter, query]);
 
   return (
-    <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
+    <div className="mx-auto max-w-4xl px-4 py-6 sm:px-6">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
-          <h1 className="font-display-kufi text-2xl font-bold text-[#8C5A2B] dark:text-[#DEAB65]">
-            فهرس سور القرآن الكريم
+          <h1 className="text-xl font-bold text-[#141413] dark:text-[#F5F2EA]">
+            فهرس السور
           </h1>
-          <p className="mt-1 text-sm text-[#6B4E2E] dark:text-[#C5D2C9]">
-            ١١٤ سورة بالرسم العثماني الموثّق لرواية حفص عن عاصم — اختر السورة للانتقال للتلاوة.
+          <p className="mt-1 text-xs text-[#6B655B] dark:text-white/55">
+            ١١٤ سورة بالرسم العثماني (حفص عن عاصم) — اختر السورة للانتقال الفوري.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative">
-            <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B4E2E] dark:text-[#DEAB65]" />
+            <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B655B] dark:text-white/45" />
             <input
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="ابحث باسم السورة أو رقمها..."
               aria-label="ابحث باسم السورة أو رقمها"
-              className="w-60 rounded-xl border border-[#8C5A2B]/30 bg-[#FBF3E6] py-2 pr-9 pl-3 text-sm text-[#1C1917] placeholder:text-[#8C5A2B]/60 dark:border-[#DEAB65]/30 dark:bg-[#06201D] dark:text-[#F3E9D6] dark:placeholder:text-[#A8BDB2]"
+              className="w-56 rounded-full border border-black/10 bg-black/[0.04] py-2 pr-9 pl-4 text-xs text-[#141413] placeholder:text-[#6B655B]/70 dark:border-white/12 dark:bg-white/[0.06] dark:text-[#F5F2EA] dark:placeholder:text-white/40"
             />
           </div>
 
-          <div className="flex items-center gap-1 rounded-xl border border-[#8C5A2B]/25 bg-[#EFE7D8] p-1 dark:border-[#DEAB65]/25 dark:bg-[#06201D]">
+          <div className="flex items-center gap-1 rounded-full border border-black/10 bg-black/[0.04] p-1 dark:border-white/12 dark:bg-white/[0.06]">
             {(
               [
                 ['all', 'الكل'],
@@ -67,10 +67,10 @@ export function SurahIndexView({
                 key={id}
                 type="button"
                 onClick={() => setFilter(id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                className={`rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
                   filter === id
-                    ? 'bg-linear-to-b from-[#F0C987] to-[#C8924A] text-[#06201D]'
-                    : 'text-[#5E3A0D] hover:text-[#1C1917] dark:text-[#C5D2C9] dark:hover:text-[#F3E9D6]'
+                    ? 'bg-[#141416] text-white dark:bg-white dark:text-[#141416]'
+                    : 'text-[#6B655B] hover:text-[#141413] dark:text-white/60 dark:hover:text-white'
                 }`}
               >
                 {label}
@@ -81,11 +81,11 @@ export function SurahIndexView({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="mt-10 rounded-[18px_18px_6px_6px] border border-[#8C5A2B]/25 bg-[#FBF3E6] py-14 text-center text-sm text-[#6B4E2E] dark:border-[#DEAB65]/25 dark:bg-[#0C332E]/85 dark:text-[#C5D2C9]">
+        <div className="mt-8 rounded-2xl border border-black/10 bg-black/[0.03] py-12 text-center text-sm text-[#6B655B] dark:border-white/10 dark:bg-white/[0.04] dark:text-white/55">
           لا توجد سورة مطابقة لعبارة البحث.
         </div>
       ) : (
-        <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((ch) => {
             const isSelected = ch.id === selectedSurah;
             return (
@@ -93,27 +93,27 @@ export function SurahIndexView({
                 key={ch.id}
                 type="button"
                 onClick={() => onSelectSurah(ch.id)}
-                className={`flex items-center justify-between gap-4 rounded-[16px_16px_6px_6px] border p-4 text-right transition-colors ${
+                className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-right transition-colors ${
                   isSelected
-                    ? 'border-[#8C5A2B] bg-[#DEAB65]/20 dark:border-[#DEAB65] dark:bg-[#DEAB65]/18'
-                    : 'border-[#8C5A2B]/20 bg-[#FBF3E6] hover:bg-[#EFE7D8] dark:border-[#DEAB65]/20 dark:bg-[#0C332E]/85 dark:hover:bg-[#0C332E]'
+                    ? 'border-[#141416]/40 bg-black/[0.07] dark:border-white/40 dark:bg-white/[0.12]'
+                    : 'border-black/8 bg-black/[0.02] hover:bg-black/[0.05] dark:border-white/10 dark:bg-white/[0.03] dark:hover:bg-white/[0.07]'
                 }`}
               >
-                <div className="flex items-center gap-3.5">
-                  <span className="tabular-nums flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#EFE7D8] text-sm font-bold text-[#8C5A2B] dark:bg-[#06201D] dark:text-[#DEAB65]">
+                <div className="flex items-center gap-3">
+                  <span className="tabular-nums flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-black/[0.06] text-xs font-semibold text-[#141413] dark:bg-white/10 dark:text-white/90">
                     {toArabicIndic(ch.id)}
                   </span>
                   <div>
-                    <div className="font-uthmani text-xl text-[#1C1917] dark:text-[#F3E9D6]">
+                    <div className="font-uthmani text-xl leading-snug text-[#141413] dark:text-[#F5F2EA]">
                       {ch.nameArabic}
                     </div>
-                    <div className="mt-0.5 text-xs text-[#6B4E2E] dark:text-[#C5D2C9]">
+                    <div className="text-[11px] text-[#6B655B] dark:text-white/55">
                       {ch.revelationPlace === 'makkah' ? 'مكية' : 'مدنية'} ·{' '}
                       {formatAyahCountAr(ch.versesCount)}
                     </div>
                   </div>
                 </div>
-                <span className="tabular-nums text-xs text-[#6B4E2E] dark:text-[#DEAB65]/80">
+                <span className="tabular-nums text-[11px] text-[#6B655B] dark:text-white/45">
                   ص {toArabicIndic(ch.pages[0])}
                 </span>
               </button>
