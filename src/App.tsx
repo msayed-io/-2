@@ -750,20 +750,38 @@ export default function App() {
                 </select>
               </div>
 
-              <div className="border-t border-black/8 pt-3 dark:border-white/10">
-                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs">
-                  <span className="font-medium">إظهار الفحوص الآلية غير المتحقق منها بعد</span>
-                  <input
-                    type="checkbox"
-                    data-testid="optin-unverified-toggle"
-                    checked={sdk.optInUnverified}
-                    onChange={(e) => sdk.setOptInUnverified(e.target.checked)}
-                    className="h-4 w-4 accent-[#63b3ff]"
-                  />
-                </label>
-                <p className="mt-1 text-[11px] leading-snug text-[#6B655B] dark:text-white/55">
-                  تُظهر تنبيهات التشكيل والمد والقلقلة والشدة أوليّاً، وقد تخطئ ولا تغني عن التلقي على الشيخ المتقن.
-                </p>
+              <div className="space-y-3 border-t border-black/8 pt-3 dark:border-white/10">
+                <div>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs">
+                    <span className="font-medium">فحص إبدال الحروف والحركات (تشمل قيد التحقق)</span>
+                    <input
+                      type="checkbox"
+                      data-testid="optin-unverified-toggle"
+                      checked={sdk.optInUnverified}
+                      onChange={(e) => sdk.setOptInUnverified(e.target.checked)}
+                      className="h-4 w-4 accent-[#63b3ff]"
+                    />
+                  </label>
+                  <p className="mt-1 text-[11px] leading-snug text-[#6B655B] dark:text-white/55">
+                    يُفعِّل رصد إبدال الحروف وتبديل الحركات في النطق، ويُعلِّم الملاحظات قيد التحقق الإضافي بوضوح.
+                  </p>
+                </div>
+
+                <div className="border-t border-black/6 pt-2.5 dark:border-white/8">
+                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs">
+                    <span className="font-medium">تضمين تنبيهات التجويد الأولية (المد والقلقلة والشدّة)</span>
+                    <input
+                      type="checkbox"
+                      data-testid="experimental-tajweed-toggle"
+                      checked={sdk.includeExperimentalTajweed}
+                      onChange={(e) => sdk.setIncludeExperimentalTajweed(e.target.checked)}
+                      className="h-4 w-4 accent-[#63b3ff]"
+                    />
+                  </label>
+                  <p className="mt-1 text-[11px] leading-snug text-[#6B655B] dark:text-white/55">
+                    رؤوس تجويد تجريبية؛ إيقافها يتجنّب التنبيهات الخاطئة على القراءات المتقنة ولا تغني عن التلقي على الشيخ.
+                  </p>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">

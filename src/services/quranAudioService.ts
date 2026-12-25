@@ -126,6 +126,16 @@ export function getAyahAudioUrls(
     );
   }
 
+  const proxyParams = new URLSearchParams({
+    reciter: profile.id,
+    surah: String(Math.max(1, Math.trunc(surah))),
+    ayah: String(Math.max(1, Math.trunc(ayah))),
+  });
+  if (globalNum !== null) {
+    proxyParams.set('global', String(globalNum));
+  }
+  urls.push(`/api/ayah-audio?${proxyParams.toString()}`);
+
   return urls;
 }
 
@@ -181,8 +191,26 @@ export function useAyahAudioPlayer(
       fallbackQueueRef.current = rest;
 
       const el = audioRef.current;
+      el.onplaying = null;
+      el.onwaiting = null;
+      el.onended = null;
+      el.onerror = null;
       el.pause();
       el.src = nextUrl;
+
+      let advancedToFallback = false;
+      const tryNextFallback = (fallbackErrMsg: string) => {
+        if (activeKeyRef.current !== key || advancedToFallback) return;
+        if (fallbackQueueRef.current.length > 0) {
+          advancedToFallback = true;
+          playUrlList(key, fallbackQueueRef.current);
+        } else {
+          activeKeyRef.current = null;
+          setPlayingAyahKey(null);
+          setLoadingAyahKey(null);
+          setAudioError(fallbackErrMsg);
+        }
+      };
 
       el.onplaying = () => {
         if (activeKeyRef.current !== key) return;
@@ -204,32 +232,22 @@ export function useAyahAudioPlayer(
       };
 
       el.onerror = () => {
-        if (activeKeyRef.current !== key) return;
-        if (fallbackQueueRef.current.length > 0) {
-          const nextFallback = fallbackQueueRef.current;
-          playUrlList(key, nextFallback);
-        } else {
-          activeKeyRef.current = null;
-          setPlayingAyahKey(null);
-          setLoadingAyahKey(null);
-          setAudioError('تعذر الاتصال بخادم التلاوة الصوتية؛ تحقّق من الشبكة ثم أعد المحاولة.');
-        }
+        tryNextFallback('تعذر الاتصال بخادم التلاوة الصوتية؛ تحقّق من الشبكة ثم أعد المحاولة.');
       };
 
       void el.play().catch((err) => {
         if (activeKeyRef.current !== key) return;
-        // NotAllowedError on autoplay restriction or stream error: try next fallback or show clean error
-        if (fallbackQueueRef.current.length > 0) {
-          playUrlList(key, fallbackQueueRef.current);
+        if (err instanceof Error && err.name === 'AbortError') {
           return;
         }
-        activeKeyRef.current = null;
-        setPlayingAyahKey(null);
-        setLoadingAyahKey(null);
-        const msg = err instanceof Error && err.name === 'NotAllowedError'
-          ? 'يرجى الضغط مجدداً للسماح بتشغيل الصوت في المتصفح.'
-          : 'تعذر تشغيل تلاوة الآية الصوتية.';
-        setAudioError(msg);
+        if (err instanceof Error && err.name === 'NotAllowedError') {
+          activeKeyRef.current = null;
+          setPlayingAyahKey(null);
+          setLoadingAyahKey(null);
+          setAudioError('يرجى الضغط مجدداً للسماح بتشغيل الصوت في المتصفح.');
+          return;
+        }
+        tryNextFallback('تعذر تشغيل تلاوة الآية الصوتية.');
       });
     },
     [],

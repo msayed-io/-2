@@ -275,3 +275,186 @@ test('summarizeAyahFeedback skips short 1-2 phoneme particles omitted only by Vi
   assert.equal(summary.words['2:0']?.status, 'matched');
   assert.equal(summary.missedCount, 0);
 });
+
+test('summarizeAyahFeedback returns clean outcome when alignedWordCount is 0 even if sites has noise entries', () => {
+  const silent = makeBaseResult();
+  silent.spans = silent.path.map((_, i) => [i, -1, -1]);
+
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: silent,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { vowel_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+  });
+
+  assert.equal(Object.keys(summary.words).length, 0);
+  assert.equal(summary.outcome.correct, true);
+});
+
+test('summarizeAyahFeedback respects startWordIndex and skipFinalWordWasl boundaries', () => {
+  const res = makeBaseResult();
+  res.madd.items.push({
+    i: 12, // word 2 (last word)
+    class: 'fixed2',
+    scoring: [2],
+    aared_at_stop: false,
+    ratio: 0.9,
+    count: { strict: 1, balanced: 1 },
+    flagged: { strict: true, balanced: true },
+  });
+  res.spans[11] = [11, 26, 28];
+  res.spans[12] = [12, 28, 30];
+
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: res,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { vowel_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    startWordIndex: 1,
+    skipFinalWordWasl: true,
+    isCompleteAyah: true,
+  });
+
+  // Word 0 skipped (before startWordIndex)
+  assert.equal(summary.words['1:0'], undefined);
+  // Word 1 keeps gemination warning
+  assert.equal(summary.words['1:1']?.status, 'warning');
+  // Word 2 keeps matched without wasl final-word penalty
+  assert.equal(summary.words['1:2']?.status, 'matched');
+});
+
+test('summarizeAyahFeedback guards against false omitted flag when CTC sites checked word consonants', () => {
+  const res = makeBaseResult();
+  res.sites = [
+    {
+      i: 11,
+      window: [12, 31],
+      word: 2,
+      classes: {},
+      flagged: { strict: null, balanced: null },
+    },
+  ];
+  res.gemination = [];
+
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: res,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { cons_sub: 'validated', cons_del: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    consOmissionChecked: true,
+    isCompleteAyah: true,
+  });
+
+  assert.equal(summary.words['1:2']?.status, 'matched');
+  assert.equal(summary.missedCount, 0);
+});
+
+test('summarizeAyahFeedback deduplicates long_to_short against madd and suppresses cascading gemination/qalqalah on cons_sub word', () => {
+  const res = makeBaseResult();
+  res.sites = [
+    {
+      i: 7,
+      window: [23, 34],
+      word: 1,
+      classes: {
+        long_to_short: {
+          alternative: [23, 32],
+          llr_log_probs: 4.5,
+          llr_inter1: 4.2,
+          fused: 4.3,
+          label: 'long_to_short:u',
+        },
+        cons_sub: {
+          alternative: [25, 34],
+          llr_log_probs: 5.0,
+          llr_inter1: 4.8,
+          fused: 4.9,
+          label: 'sub0:m',
+        },
+      },
+      flagged: {
+        strict: { classes: ['long_to_short'], site_class: 'long_to_short' },
+        balanced: { classes: ['long_to_short'], site_class: 'long_to_short' },
+      },
+    },
+  ];
+  res.madd.items = [
+    {
+      i: 8, // matches s.i + 1
+      class: 'fixed2',
+      scoring: [2],
+      aared_at_stop: false,
+      ratio: 1.0,
+      count: { strict: 1, balanced: 1 },
+      flagged: { strict: true, balanced: true },
+    },
+  ];
+  res.qalqalah = [];
+  res.gemination = [];
+
+  const deduped = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: res,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { long_to_short: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    isCompleteAyah: false,
+  });
+
+  // Only one note for long_to_short; duplicate madd note suppressed
+  assert.equal(deduped.words['1:1']?.notes.length, 1);
+
+  // Now check severe cons_sub suppresses secondary gemination/qalqalah on the same word
+  res.sites[0].flagged.strict = { classes: ['cons_sub'], site_class: 'cons_sub' };
+  res.madd.items = [];
+  res.gemination = [{ i: 6, p_held: 0.12, flagged: { strict: true, balanced: true } }];
+  res.qalqalah = [{ i: 5, p_qalqalah: 0.1, flagged: { strict: true, balanced: true } }];
+  res.path[5] = 22;
+
+  const severeWord = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: res,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { cons_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    isCompleteAyah: false,
+  });
+
+  assert.equal(severeWord.words['1:1']?.status, 'missed');
+  assert.equal(severeWord.words['1:1']?.notes.length, 1);
+  assert.equal(severeWord.words['1:1']?.notes[0].kind, 'letter');
+});
+

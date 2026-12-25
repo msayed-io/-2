@@ -253,25 +253,29 @@ export function summarizeCalibrationStatuses(
 export function collectOptInChecks(
   ctx: CalibrationContext,
   includeUnverified: boolean,
+  options?: { includeExperimentalTajweed?: boolean },
 ): string[] {
   if (!includeUnverified) return [];
+  const includeExpTajweed = options?.includeExperimentalTajweed ?? true;
   const optIn: string[] = [];
   for (const [cls, block] of Object.entries(ctx.sites)) {
     if (block?.status === 'unverified' || block?.status === 'experimental') {
       optIn.push(cls);
     }
   }
-  if (ctx.madd.status === 'unverified' || ctx.madd.status === 'experimental') {
-    optIn.push('madd');
-  }
-  if (ctx.qalqalah.status === 'unverified' || ctx.qalqalah.status === 'experimental') {
-    optIn.push('qalqalah');
-  }
-  if (ctx.gemination.status === 'unverified' || ctx.gemination.status === 'experimental') {
-    optIn.push('gemination');
-  }
-  if (ctx.word && (ctx.word.status === 'unverified' || ctx.word.status === 'experimental')) {
-    optIn.push('word');
+  if (includeExpTajweed) {
+    if (ctx.madd.status === 'unverified' || ctx.madd.status === 'experimental') {
+      optIn.push('madd');
+    }
+    if (ctx.qalqalah.status === 'unverified' || ctx.qalqalah.status === 'experimental') {
+      optIn.push('qalqalah');
+    }
+    if (ctx.gemination.status === 'unverified' || ctx.gemination.status === 'experimental') {
+      optIn.push('gemination');
+    }
+    if (ctx.word && (ctx.word.status === 'unverified' || ctx.word.status === 'experimental')) {
+      optIn.push('word');
+    }
   }
   return optIn;
 }

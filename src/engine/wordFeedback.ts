@@ -187,6 +187,12 @@ export function summarizeAyahFeedback(params: {
   refWordUnitCounts?: number[];
   /** When false (user stopped mid-ayah), trailing unrecited words are left unflagged. */
   isCompleteAyah?: boolean;
+  /** Optional 0-based ref word index where recitation intentionally started (earlier words stay unflagged). */
+  startWordIndex?: number;
+  /** True when the learner joined this ayah directly to the next without stopping (wasl); final word is never flagged. */
+  skipFinalWordWasl?: boolean;
+  /** True when cons_del or cons_sub CTC checks were active in evaluateTake. */
+  consOmissionChecked?: boolean;
 }): AyahFeedbackSummary {
   const {
     ayah,
@@ -198,14 +204,20 @@ export function summarizeAyahFeedback(params: {
     tokenName,
     refWordUnitCounts,
     isCompleteAyah = true,
+    startWordIndex = 0,
+    skipFinalWordWasl = false,
+    consOmissionChecked = false,
   } = params;
   const maddPreset = mapSitePresetToMaddPreset(preset);
   const wordPreset = mapSitePresetToWordPreset(preset);
 
   const notesByDisplayWord = new Map<number, WordFeedbackNote[]>();
+  const seenWordRuleKeys = new Set<string>();
   const severityByDisplayWord = new Map<number, WordVisualStatus>();
   const framesByRefWord = new Map<number, number>();
   const unitCountByRefWord = new Map<number, number>();
+  const severeConsRefWords = new Set<number>();
+  const longToShortVowelUnits = new Set<number>();
 
   for (let i = 0; i < result.path_word.length; i++) {
     const rw = result.path_word[i];
@@ -215,12 +227,49 @@ export function summarizeAyahFeedback(params: {
     framesByRefWord.set(rw, (framesByRefWord.get(rw) ?? 0) + len);
   }
 
+  let lastAlignedRefWord = -1;
+  let alignedWordCount = 0;
+  for (let rw = 0; rw < refWordCount; rw++) {
+    if ((framesByRefWord.get(rw) ?? 0) > 0) {
+      lastAlignedRefWord = rw;
+      alignedWordCount++;
+    }
+  }
+
+  // Silent or completely unaligned take: never fabricate mistakes
+  if (alignedWordCount === 0) {
+    return {
+      ayah,
+      words: {},
+      matchedCount: 0,
+      warningCount: 0,
+      missedCount: 0,
+      outcome: { correct: true },
+    };
+  }
+
+  const minRefWord = Math.max(0, startWordIndex);
+  const maxRefWord = isCompleteAyah ? refWordCount - 1 : lastAlignedRefWord;
+  const lastRefWord = refWordCount - 1;
+
+  const isInRecitedRange = (rw: number): boolean => {
+    if (rw < minRefWord || rw > maxRefWord) return false;
+    if (skipFinalWordWasl && rw === lastRefWord) return false;
+    return true;
+  };
+
   const pushNote = (
     refWordIdx: number,
     severity: WordVisualStatus,
     note: WordFeedbackNote,
-  ) => {
+  ): boolean => {
     const dispIdx = mapRefWordToDisplayWordIndex(refWordIdx, refWordCount, displayWordCount);
+    const dedupeKey = `${dispIdx}:${note.kind}:${note.titleAr}`;
+    if (seenWordRuleKeys.has(dedupeKey)) {
+      return false;
+    }
+    seenWordRuleKeys.add(dedupeKey);
+
     const list = notesByDisplayWord.get(dispIdx) ?? [];
     list.push(note);
     notesByDisplayWord.set(dispIdx, list);
@@ -231,6 +280,7 @@ export function summarizeAyahFeedback(params: {
         severityByDisplayWord.set(dispIdx, severity);
       }
     }
+    return true;
   };
 
   const ruleIds = new Set<string>();
@@ -238,104 +288,126 @@ export function summarizeAyahFeedback(params: {
 
   // 1. Sites (consonants, vowels/harakat, length swaps)
   for (const s of result.sites) {
+    if (!isInRecitedRange(s.word)) continue;
     const cls = s.flagged[preset]?.site_class;
     if (!cls) continue;
-    totalMistakes++;
-    ruleIds.add(cls);
     const isSevere = SEVERE_SITE_CLASSES.has(cls);
     const detail = s.classes[cls];
     const status = calibrationStatus.sites[cls];
     const diag = formatSiteDiagnosisAr(s, cls, detail, tokenName);
-    pushNote(s.word, isSevere ? 'missed' : 'warning', {
+    const added = pushNote(s.word, isSevere ? 'missed' : 'warning', {
       kind: isSevere ? 'letter' : 'harakat',
       titleAr: diag.titleAr,
       detailAr: diag.detailAr,
       unverified: status !== 'validated',
     });
+    if (added) {
+      totalMistakes++;
+      ruleIds.add(cls);
+    }
+    if (isSevere) {
+      severeConsRefWords.add(s.word);
+    }
+    if (cls === 'long_to_short' && s.window.length > 1) {
+      longToShortVowelUnits.add(s.i + 1);
+    }
   }
 
   // 2. Madd (lengthening)
   for (const m of result.madd.items) {
     if (!m.flagged[maddPreset]) continue;
-    totalMistakes++;
-    ruleIds.add('madd');
+    if (longToShortVowelUnits.has(m.i)) continue;
     const refWord = result.path_word[m.i] ?? 0;
+    if (!isInRecitedRange(refWord)) continue;
+
     const measuredCount = m.count[maddPreset];
     const allowedText = m.scoring.map(toArabicIndic).join(' أو ');
     const minAllowed = m.scoring.length > 0 ? Math.min(...m.scoring) : 2;
     const maxAllowed = m.scoring.length > 0 ? Math.max(...m.scoring) : 2;
+    const maddLabel = MADD_CLASS_LABELS_AR[m.class] ?? 'المدّ';
     const directionTitle =
       measuredCount !== null && measuredCount < minAllowed
-        ? `تقصير ${MADD_CLASS_LABELS_AR[m.class]}`
+        ? `تقصير ${maddLabel}`
         : measuredCount !== null && measuredCount > maxAllowed
-          ? `إطالة زائدة في ${MADD_CLASS_LABELS_AR[m.class]}`
-          : `مقدار ${MADD_CLASS_LABELS_AR[m.class]}`;
+          ? `إطالة زائدة في ${maddLabel}`
+          : `مقدار ${maddLabel}`;
     const vowelId = result.path[m.i];
     const vowelDesc =
       typeof vowelId === 'number'
         ? describeUnitAr(vowelId, tokenName?.(vowelId) ?? null).bare
         : 'حرف المدّ';
 
-    pushNote(refWord, 'warning', {
+    const added = pushNote(refWord, 'warning', {
       kind: 'tajweed',
       titleAr: directionTitle,
       detailAr: `قُدِّر زمن «${vowelDesc}» بنحو ${measuredCount !== null ? toArabicIndic(measuredCount) : '—'} حركات، والمعتمد في هذا الموضع ${allowedText} حركات.`,
       ruleCategory: 'madd',
       unverified: calibrationStatus.madd !== 'validated',
     });
+    if (added) {
+      totalMistakes++;
+      ruleIds.add('madd');
+    }
   }
 
   // 3. Qalqalah
   for (const q of result.qalqalah) {
     if (!q.flagged[maddPreset]) continue;
-    totalMistakes++;
-    ruleIds.add('qalqalah');
     const refWord = result.path_word[q.i] ?? 0;
+    if (!isInRecitedRange(refWord) || severeConsRefWords.has(refWord)) continue;
+
     const letterId = result.path[q.i];
     const letterDesc =
       typeof letterId === 'number'
         ? describeUnitAr(letterId, tokenName?.(letterId) ?? null)
         : { bare: 'حرف القلقلة', full: 'حرف القلقلة' };
-    pushNote(refWord, 'warning', {
+    const added = pushNote(refWord, 'warning', {
       kind: 'tajweed',
       titleAr: `وضوح القلقلة (${letterDesc.bare})`,
       detailAr: `«${letterDesc.full}» ساكن هنا وموضعه القلقلة، ولم يظهر اهتزاز صوت القلقلة بوضوح كافٍ عند النطق.`,
       ruleCategory: 'qalqalah',
       unverified: calibrationStatus.qalqalah !== 'validated',
     });
+    if (added) {
+      totalMistakes++;
+      ruleIds.add('qalqalah');
+    }
   }
 
   // 4. Gemination (Shadda)
   for (const g of result.gemination) {
     if (!g.flagged[maddPreset]) continue;
-    totalMistakes++;
-    ruleIds.add('gemination');
     const refWord = result.path_word[g.i] ?? 0;
+    if (!isInRecitedRange(refWord) || severeConsRefWords.has(refWord)) continue;
+
     const letterId = result.path[g.i];
     const letterDesc =
       typeof letterId === 'number'
         ? describeUnitAr(letterId, tokenName?.(letterId) ?? null)
         : { bare: 'الحرف المشدّد', full: 'الحرف المشدّد' };
-    pushNote(refWord, 'warning', {
+    const added = pushNote(refWord, 'warning', {
       kind: 'tajweed',
       titleAr: `تخفيف الشدّة (${letterDesc.bare})`,
       detailAr: `«${letterDesc.full}» مشدّد في هذا الموضع، وظهر زمن التشديد أقصر من المعتاد (يلزم تمكين النطق بحرفين).`,
       ruleCategory: 'shadda',
       unverified: calibrationStatus.gemination !== 'validated',
     });
+    if (added) {
+      totalMistakes++;
+      ruleIds.add('gemination');
+    }
   }
 
   // 5. Per-word readout (if provided by calibration)
   if (result.words) {
     for (const w of result.words) {
       if (!w.flagged[wordPreset]) continue;
+      if (!isInRecitedRange(w.word)) continue;
       const dispIdx = mapRefWordToDisplayWordIndex(w.word, refWordCount, displayWordCount);
       if (!notesByDisplayWord.has(dispIdx)) {
-        totalMistakes++;
-        ruleIds.add(w.class);
         const rawPart = w.label.includes(':') ? w.label.split(':')[1] : '';
         const heardInfo = rawPart ? describeRawLabelTokenAr(rawPart) : null;
-        pushNote(
+        const added = pushNote(
           w.word,
           SEVERE_SITE_CLASSES.has(w.class) ? 'missed' : 'warning',
           {
@@ -347,47 +419,52 @@ export function summarizeAyahFeedback(params: {
             unverified: calibrationStatus.word !== 'validated',
           },
         );
+        if (added) {
+          totalMistakes++;
+          ruleIds.add(w.class);
+        }
       }
     }
   }
 
   // 6. Check words with zero aligned frames on Viterbi timing.
-  // Skip completely on silent takes (zero aligned words), skip trailing unrecited words
-  // when `!isCompleteAyah`, and guard ultra-short 1-2 phoneme particles in connected speech
-  // against false red marks caused by Viterbi frame collapsing.
-  let lastAlignedRefWord = -1;
-  let alignedWordCount = 0;
+  // Skip unrecited prefix/suffix words, short 1-2 phoneme particles, AND words whose consonants
+  // were already evaluated by CTC `sites` (`consOmissionChecked`) without flagging deletion/substitution.
+  const unrecitedDisplayWords = new Set<number>();
+  const enoughSpeechForMidWordOmission =
+    isCompleteAyah || alignedWordCount >= Math.max(2, Math.ceil(refWordCount * 0.4));
+
   for (let rw = 0; rw < refWordCount; rw++) {
-    if ((framesByRefWord.get(rw) ?? 0) > 0) {
-      lastAlignedRefWord = rw;
-      alignedWordCount++;
+    const dispIdx = mapRefWordToDisplayWordIndex(rw, refWordCount, displayWordCount);
+    if (rw < minRefWord || (!isCompleteAyah && rw > lastAlignedRefWord)) {
+      unrecitedDisplayWords.add(dispIdx);
+      continue;
     }
-  }
+    if (skipFinalWordWasl && rw === lastRefWord) {
+      continue;
+    }
 
-  const trailingUnrecited = new Set<number>();
-  if (alignedWordCount > 0) {
-    const enoughSpeechForMidWordOmission =
-      isCompleteAyah || alignedWordCount >= Math.max(2, Math.ceil(refWordCount * 0.4));
-
-    for (let rw = 0; rw < refWordCount; rw++) {
-      const frames = framesByRefWord.get(rw) ?? 0;
-      const dispIdx = mapRefWordToDisplayWordIndex(rw, refWordCount, displayWordCount);
-      if (frames === 0 && !severityByDisplayWord.has(dispIdx)) {
-        if (!isCompleteAyah && rw > lastAlignedRefWord) {
-          trailingUnrecited.add(dispIdx);
-          continue;
-        }
-        const wordLen = refWordUnitCounts?.[rw] ?? unitCountByRefWord.get(rw) ?? 3;
-        if (!enoughSpeechForMidWordOmission || wordLen < 3) {
-          continue;
-        }
+    const frames = framesByRefWord.get(rw) ?? 0;
+    if (frames === 0 && !severityByDisplayWord.has(dispIdx)) {
+      const wordLen = refWordUnitCounts?.[rw] ?? unitCountByRefWord.get(rw) ?? 3;
+      if (!enoughSpeechForMidWordOmission || wordLen < 3) {
+        continue;
+      }
+      const sitesForWord = result.sites.filter((s) => s.word === rw);
+      if (consOmissionChecked && sitesForWord.length > 0) {
+        // CTC forward-backward already checked every consonant in this word and heard them clearly;
+        // do not emit a false `missed` flag from Viterbi timing frame collapsing.
+        continue;
+      }
+      const added = pushNote(rw, 'missed', {
+        kind: 'omitted',
+        titleAr: 'لم يُسمع نطق الكلمة بوضوح',
+        detailAr:
+          'لم ترتبط إطارات صوتية واضحة بهذه الكلمة أثناء التلاوة؛ يُرجى مراجعة نطقها أو تجاوز الملاحظة إذا قرأتها.',
+        unverified: false,
+      });
+      if (added) {
         totalMistakes++;
-        pushNote(rw, 'missed', {
-          kind: 'omitted',
-          titleAr: 'لم يُسمع نطق الكلمة بوضوح',
-          detailAr: 'لم ترتبط إطارات صوتية واضحة بهذه الكلمة أثناء التلاوة؛ يُرجى مراجعة نطقها أو تجاوز الملاحظة إذا قرأتها.',
-          unverified: false,
-        });
       }
     }
   }
@@ -398,7 +475,7 @@ export function summarizeAyahFeedback(params: {
   let missedCount = 0;
 
   for (let d = 0; d < displayWordCount; d++) {
-    if (alignedWordCount === 0 || trailingUnrecited.has(d)) {
+    if (unrecitedDisplayWords.has(d)) {
       continue;
     }
     const status = severityByDisplayWord.get(d) ?? 'matched';
@@ -458,7 +535,7 @@ function sliceTensorByMs(
  */
 export function extractEngineHeadsWindow(
   heads: TajweedHeads,
-  windowMs?: { startMs: number; endMs: number },
+  windowMs?: { startMs: number; endMs: number; exact?: boolean },
 ): EngineHeads | null {
   const lp = heads.get('log_probs');
   const i1 = heads.get('inter1_log_probs');
@@ -477,8 +554,8 @@ export function extractEngineHeadsWindow(
     };
   }
 
-  const paddedStart = Math.max(0, windowMs.startMs - 160);
-  const paddedEnd = windowMs.endMs + 200;
+  const paddedStart = windowMs.exact ? Math.max(0, windowMs.startMs) : Math.max(0, windowMs.startMs - 160);
+  const paddedEnd = windowMs.exact ? windowMs.endMs : windowMs.endMs + 200;
   return {
     log_probs: sliceTensorByMs(lp, paddedStart, paddedEnd),
     inter1_log_probs: sliceTensorByMs(i1, paddedStart, paddedEnd),

@@ -36,6 +36,11 @@ test('getAyahAudioUrls returns verified HTTPS primary & fallback URLs for Husary
     'https://cdn.islamic.network/quran/audio/128/ar.husary/2.mp3',
   );
 
+  assert.equal(
+    husaryUrls[2],
+    '/api/ayah-audio?reciter=husary&surah=1&ayah=2&global=2',
+  );
+
   const minshawyUrls = getAyahAudioUrls('minshawy', 2, 1, SAMPLE_CHAPTERS);
   assert.equal(
     minshawyUrls[0],
@@ -44,6 +49,16 @@ test('getAyahAudioUrls returns verified HTTPS primary & fallback URLs for Husary
   assert.equal(
     minshawyUrls[1],
     'https://cdn.islamic.network/quran/audio/128/ar.minshawi/8.mp3',
+  );
+  assert.equal(
+    minshawyUrls[2],
+    '/api/ayah-audio?reciter=minshawy&surah=2&ayah=1&global=8',
+  );
+
+  const noChaptersUrls = getAyahAudioUrls('minshawy_mujawwad', 1, 1);
+  assert.equal(
+    noChaptersUrls[noChaptersUrls.length - 1],
+    '/api/ayah-audio?reciter=minshawy_mujawwad&surah=1&ayah=1',
   );
 
   assert.ok(RECITERS.some((r) => r.id === 'husary'));

@@ -56,6 +56,7 @@ const APP_BUILD = '1';
 
 const STORAGE_PRESET_KEY = 'murattal-preset';
 const STORAGE_OPTIN_KEY = 'murattal-optin-unverified';
+const STORAGE_EXP_TAJWEED_KEY = 'murattal-exp-tajweed';
 const STORAGE_CTX_MODE_KEY = 'murattal-context-mode';
 
 function readStoredPreset(): SitePreset {
@@ -79,6 +80,17 @@ function readStoredOptIn(): boolean {
     // ignore
   }
   return true;
+}
+
+function readStoredExpTajweed(): boolean {
+  try {
+    const v = localStorage.getItem(STORAGE_EXP_TAJWEED_KEY);
+    if (v === 'true') return true;
+    if (v === 'false') return false;
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 function readStoredContextMode(): StreamingContextMode {
@@ -150,6 +162,9 @@ export interface AyahEvaluationRecord {
   displayWordCount: number;
   refWordUnitCounts: number[];
   isCompleteAyah: boolean;
+  startWordIndex: number;
+  skipFinalWordWasl: boolean;
+  consOmissionChecked: boolean;
   result: EngineResult;
   calibrationStatus: {
     sites: Record<string, string>;
@@ -269,6 +284,9 @@ export function useTajweedSession() {
 
   const [preset, setPresetState] = useState<SitePreset>(readStoredPreset);
   const [optInUnverified, setOptInUnverifiedState] = useState<boolean>(readStoredOptIn);
+  const [includeExperimentalTajweed, setIncludeExperimentalTajweedState] = useState<boolean>(
+    readStoredExpTajweed,
+  );
   const [contextMode, setContextModeState] = useState<StreamingContextMode>(readStoredContextMode);
 
   const setPreset = useCallback((next: SitePreset) => {
@@ -284,6 +302,15 @@ export function useTajweedSession() {
     setOptInUnverifiedState(next);
     try {
       localStorage.setItem(STORAGE_OPTIN_KEY, String(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const setIncludeExperimentalTajweed = useCallback((next: boolean) => {
+    setIncludeExperimentalTajweedState(next);
+    try {
+      localStorage.setItem(STORAGE_EXP_TAJWEED_KEY, String(next));
     } catch {
       // ignore
     }
@@ -328,6 +355,7 @@ export function useTajweedSession() {
     heads: TajweedHeads;
     surah: number;
     startAyah: number;
+    startWordIndex: number;
     visitedAyahs: number[];
     ayahSpansMs: Record<number, { startMs: number; endMs: number }>;
     finalAlign: LiveAlignState | null;
@@ -573,6 +601,7 @@ export function useTajweedSession() {
       heads: TajweedHeads;
       surah: number;
       startAyah: number;
+      startWordIndex?: number;
       visitedAyahs: number[];
       ayahSpansMs: Record<number, { startMs: number; endMs: number }>;
       finalAlign: LiveAlignState | null;
@@ -581,6 +610,7 @@ export function useTajweedSession() {
       clipName: string | null;
       activePreset: SitePreset;
       includeUnverified: boolean;
+      includeExpTajweed: boolean;
       verses?: AyahVerse[];
     }): Promise<{
       state: TakeEvaluationState | null;
@@ -594,6 +624,7 @@ export function useTajweedSession() {
         heads,
         surah,
         startAyah,
+        startWordIndex = 0,
         visitedAyahs,
         ayahSpansMs,
         finalAlign,
@@ -602,6 +633,7 @@ export function useTajweedSession() {
         clipName,
         activePreset,
         includeUnverified,
+        includeExpTajweed,
         verses,
       } = params;
 
@@ -618,8 +650,15 @@ export function useTajweedSession() {
         }
         const { contextName, context: ctx } = resolved;
 
-        const optInList = collectOptInChecks(ctx, includeUnverified);
+        const optInList = collectOptInChecks(ctx, includeUnverified, {
+          includeExperimentalTajweed: includeExpTajweed,
+        });
         const calibrationStatus = summarizeCalibrationStatuses(ctx);
+        const consOmissionChecked =
+          optInList.includes('cons_del') ||
+          optInList.includes('cons_sub') ||
+          calibrationStatus.sites.cons_del === 'validated' ||
+          calibrationStatus.sites.cons_sub === 'validated';
 
         // Include only ayahs actually confirmed with settled speech (or startAyah) —
         // ignore spurious trailing ayahs briefly touched by optimistic pending tokens.
@@ -649,23 +688,34 @@ export function useTajweedSession() {
         const allRules = new Set<string>();
         let totalMistakes = 0;
 
-        for (const a of targetAyahs) {
+        for (let idx = 0; idx < targetAyahs.length; idx++) {
+          const a = targetAyahs[idx];
           const cached = await loadSingleAyahReference(model, surah, a, verses);
           if (!cached) continue;
 
           const spanMs = ayahSpansMs[a];
-          const windowMs = isSingleAyah
-            ? undefined
-            : spanMs
-              ? {
-                  startMs: Math.max(0, spanMs.startMs - 160),
-                  endMs: spanMs.endMs + 200,
-                }
-              : undefined;
+          const prevSpanMs = idx > 0 ? ayahSpansMs[targetAyahs[idx - 1]] : undefined;
+          const nextSpanMs = idx + 1 < targetAyahs.length ? ayahSpansMs[targetAyahs[idx + 1]] : undefined;
 
           // When multi-ayah, skip spurious extra ayahs with empty/micro span
           if (!isSingleAyah && a !== startAyah && (!spanMs || spanMs.endMs - spanMs.startMs < 160)) {
             continue;
+          }
+
+          // Compute single-padded boundary-clamped window so adjacent ayahs never bleed frames
+          let windowMs: { startMs: number; endMs: number; exact?: boolean } | undefined;
+          if (!isSingleAyah && spanMs) {
+            let winStart = Math.max(0, spanMs.startMs - 140);
+            let winEnd = spanMs.endMs + 180;
+            if (prevSpanMs && spanMs.startMs >= prevSpanMs.endMs) {
+              const mid = Math.floor((prevSpanMs.endMs + spanMs.startMs) / 2);
+              winStart = Math.max(winStart, mid);
+            }
+            if (nextSpanMs && nextSpanMs.startMs >= spanMs.endMs) {
+              const mid = Math.ceil((spanMs.endMs + nextSpanMs.startMs) / 2);
+              winEnd = Math.min(winEnd, mid);
+            }
+            windowMs = { startMs: winStart, endMs: Math.max(winStart + 80, winEnd), exact: true };
           }
 
           const engHeads = extractEngineHeadsWindow(heads, windowMs);
@@ -680,9 +730,22 @@ export function useTajweedSession() {
           const lastWordThreshold = Math.max(0, cached.refWords.length - 1);
           const isCompleteAyah =
             clipName !== null ||
+            a < toAyah ||
             !finalAlign ||
             a !== finalAlign.activeAyah ||
-            (finalAlign.activeWordIndex >= lastWordThreshold && finalAlign.subwordProgress >= 0.65);
+            (finalAlign.activeWordIndex >= lastWordThreshold && finalAlign.subwordProgress >= 0.55) ||
+            Boolean(finalAlign.committedWords[`${a}:${lastWordThreshold}`]);
+
+          const ayahStartWordIndex = a === startAyah ? startWordIndex : 0;
+          // Engine contract (`engine.md` Limits): when two ayahs are joined without stopping (`wasl`),
+          // the final word of the first ayah naturally changes; suppress false flags inside it.
+          const skipFinalWordWasl = Boolean(
+            !isSingleAyah &&
+              a < toAyah &&
+              spanMs &&
+              nextSpanMs &&
+              nextSpanMs.startMs - spanMs.endMs < 450,
+          );
 
           const refWordUnitCounts = cached.refWords.map((w) => w.units.length);
           const summary = summarizeAyahFeedback({
@@ -695,6 +758,9 @@ export function useTajweedSession() {
             tokenName: resolveTokenName,
             refWordUnitCounts,
             isCompleteAyah,
+            startWordIndex: ayahStartWordIndex,
+            skipFinalWordWasl,
+            consOmissionChecked,
           });
 
           perAyahOutcome[a] = summary.outcome;
@@ -709,6 +775,9 @@ export function useTajweedSession() {
             displayWordCount: cached.displayWordCount,
             refWordUnitCounts,
             isCompleteAyah,
+            startWordIndex: ayahStartWordIndex,
+            skipFinalWordWasl,
+            consOmissionChecked,
             result,
             calibrationStatus,
           });
@@ -769,7 +838,7 @@ export function useTajweedSession() {
     [loadSingleAyahReference],
   );
 
-  // Re-evaluate stored raw take instantaneously if user toggles optInUnverified in Settings
+  // Re-evaluate stored raw take instantaneously if user toggles unverified checks in Settings
   useEffect(() => {
     const raw = lastTakeRawRef.current;
     if (!raw || listening) return;
@@ -777,9 +846,10 @@ export function useTajweedSession() {
       ...raw,
       activePreset: preset,
       includeUnverified: optInUnverified,
+      includeExpTajweed: includeExperimentalTajweed,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [optInUnverified]);
+  }, [optInUnverified, includeExperimentalTajweed]);
 
   // Derived per-word feedback map updating instantaneously when preset or dismissed words change
   const wordFeedbackState = useMemo(() => {
@@ -806,6 +876,9 @@ export function useTajweedSession() {
         tokenName: resolveTokenName,
         refWordUnitCounts: rec.refWordUnitCounts,
         isCompleteAyah: rec.isCompleteAyah,
+        startWordIndex: rec.startWordIndex,
+        skipFinalWordWasl: rec.skipFinalWordWasl,
+        consOmissionChecked: rec.consOmissionChecked,
       });
 
       const filteredWords: Record<string, WordFeedbackItem> = {};
@@ -1202,6 +1275,7 @@ export function useTajweedSession() {
           heads: wholeHeads,
           surah: opts.surah,
           startAyah: opts.ayah,
+          startWordIndex: opts.startWordIndex ?? 0,
           visitedAyahs: finalAlign?.visitedAyahs ?? [opts.ayah],
           ayahSpansMs: finalAlign?.ayahSpansMs ?? {},
           finalAlign,
@@ -1215,6 +1289,7 @@ export function useTajweedSession() {
           ...lastTakeRawRef.current,
           activePreset: preset,
           includeUnverified: optInUnverified,
+          includeExpTajweed: includeExperimentalTajweed,
         });
 
         try {
@@ -1257,6 +1332,7 @@ export function useTajweedSession() {
       closeActiveSession,
       ensureReady,
       evaluateWholeTake,
+      includeExperimentalTajweed,
       listening,
       loadAyahReferencesForRange,
       loadSingleAyahReference,
@@ -1510,6 +1586,8 @@ export function useTajweedSession() {
     setPreset,
     optInUnverified,
     setOptInUnverified,
+    includeExperimentalTajweed,
+    setIncludeExperimentalTajweed,
     contextMode,
     setContextMode,
     setManualCursor,

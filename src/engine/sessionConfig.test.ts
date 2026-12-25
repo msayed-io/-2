@@ -115,6 +115,10 @@ test('readCalibrationContext & helpers read strictly from calibration JSON', () 
 
   assert.deepEqual(collectOptInChecks(resolved.context, false), []);
   assert.deepEqual(collectOptInChecks(resolved.context, true), ['cons_sub', 'qalqalah']);
+  assert.deepEqual(
+    collectOptInChecks(resolved.context, true, { includeExperimentalTajweed: false }),
+    ['cons_sub'],
+  );
   assert.equal(readCalibrationContext(null, 'c16_l64'), null);
 });
 
