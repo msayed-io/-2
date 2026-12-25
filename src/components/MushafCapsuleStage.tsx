@@ -2,11 +2,14 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   RotateCcw,
   SkipForward,
+  Square,
+  Volume2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -51,6 +54,11 @@ interface MushafCapsuleStageProps {
   hintedKeys: ReadonlySet<string>;
   hiddenAnchorAyahs: ReadonlySet<number>;
   pausePromptWordKey: string | null;
+  playingAyahKey: string | null;
+  loadingAyahKey: string | null;
+  onToggleAyahAudio: (surah: number, ayah: number) => void;
+  onPlayAyahAudio: (surah: number, ayah: number) => void;
+  onDismissWordFeedback: (wordKey: string) => void;
   onSelectAyah: (ayah: number) => void;
   onSelectPage: (page: number) => void;
   onSelectSurahAyah: (surah: number, ayah: number, wordIndex: number) => void;
@@ -65,49 +73,99 @@ interface MushafCapsuleStageProps {
 
 const BISMILLAH_UTHMANI = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ';
 
-function AyahMarker({ number }: { number: number }) {
+function AyahMarkerButton({
+  surah,
+  ayah,
+  isActiveSurah = true,
+  glyph,
+  audioState,
+  onToggle,
+}: {
+  surah: number;
+  ayah: number;
+  isActiveSurah?: boolean;
+  glyph?: string;
+  audioState: 'idle' | 'loading' | 'playing';
+  onToggle: () => void;
+}) {
+  const isActive = audioState === 'playing' || audioState === 'loading';
+  const testId = isActiveSurah ? `ayah-audio-btn-${ayah}` : `ayah-audio-btn-${surah}-${ayah}`;
+
   return (
-    <span
-      className="mx-1.5 inline-flex items-center justify-center align-middle text-[#5C5549] dark:text-white/65"
-      aria-label={`آية ${number}`}
+    <button
+      type="button"
+      data-testid={testId}
+      data-ayah-btn={ayah}
+      data-audio-state={audioState}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle();
+      }}
+      aria-label={
+        isActive
+          ? `إيقاف تلاوة الآية ${ayah}`
+          : `الاستماع إلى الآية ${ayah}`
+      }
+      title={isActive ? 'إيقاف تلاوة الآية' : 'اضغط للاستماع إلى الآية'}
+      className={`group relative mx-1 inline-flex cursor-pointer items-center justify-center align-middle transition-transform focus-visible:outline-2 focus-visible:outline-[#63b3ff] ${
+        isActive
+          ? 'h-7 w-7 rounded-full border border-[#8C5A2B]/65 bg-[#8C5A2B]/14 text-[#8C5A2B] dark:border-[#D4B483]/70 dark:bg-[#D4B483]/18 dark:text-[#D4B483]'
+          : 'rounded-full text-[#8C5A2B] hover:scale-105 hover:text-[#6B421D] dark:text-[#D4B483] dark:hover:text-[#F3DFBC]'
+      }`}
     >
-      <svg
-        width="28"
-        height="28"
-        viewBox="0 0 36 36"
-        className="inline-block"
-        aria-hidden="true"
-      >
-        <circle
-          cx="18"
-          cy="18"
-          r="14.5"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.25"
-        />
-        <circle
-          cx="18"
-          cy="18"
-          r="11.5"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="0.65"
-          strokeDasharray="1.5 2"
-        />
-        <text
-          x="18"
-          y="22.5"
-          textAnchor="middle"
-          fontSize="12.5"
-          fontFamily="IBM Plex Sans Arabic, sans-serif"
-          fontWeight="600"
-          fill="currentColor"
+      {isActive ? (
+        <>
+          <span
+            aria-hidden="true"
+            className={`absolute inset-0 rounded-full border border-current ${
+              audioState === 'loading' ? 'animate-ping opacity-40' : 'animate-pulse opacity-35'
+            }`}
+          />
+          <Square className="relative z-10 h-2.5 w-2.5 fill-current" aria-hidden="true" />
+        </>
+      ) : glyph ? (
+        <span className="inline-block select-none font-inherit leading-none">
+          {glyph}
+        </span>
+      ) : (
+        <svg
+          width="28"
+          height="28"
+          viewBox="0 0 36 36"
+          className="inline-block"
+          aria-hidden="true"
         >
-          {toArabicIndic(number)}
-        </text>
-      </svg>
-    </span>
+          <circle
+            cx="18"
+            cy="18"
+            r="14.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.25"
+          />
+          <circle
+            cx="18"
+            cy="18"
+            r="11.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="0.65"
+            strokeDasharray="1.5 2"
+          />
+          <text
+            x="18"
+            y="22.5"
+            textAnchor="middle"
+            fontSize="12.5"
+            fontFamily="IBM Plex Sans Arabic, sans-serif"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            {toArabicIndic(ayah)}
+          </text>
+        </svg>
+      )}
+    </button>
   );
 }
 
@@ -132,6 +190,11 @@ export function MushafCapsuleStage({
   hintedKeys,
   hiddenAnchorAyahs,
   pausePromptWordKey,
+  playingAyahKey,
+  loadingAyahKey,
+  onToggleAyahAudio,
+  onPlayAyahAudio,
+  onDismissWordFeedback,
   onSelectAyah,
   onSelectPage,
   onSelectSurahAyah,
@@ -469,13 +532,21 @@ export function MushafCapsuleStage({
                               data-status={effectiveStatus ?? 'none'}
                               data-pause-prompt={isPausePrompt ? 'true' : 'false'}
                               onPointerDown={() => {
-                                if (!hifdhMode || !isFirstWordAnchor || !loc || !isActiveSurah) return;
                                 longPressFiredRef.current = false;
                                 cancelLongPress();
-                                longPressTimerRef.current = window.setTimeout(() => {
-                                  longPressFiredRef.current = true;
-                                  onToggleAnchorHidden(loc.ayah);
-                                }, 500);
+                                if (hifdhMode && isFirstWordAnchor && loc && isActiveSurah) {
+                                  longPressTimerRef.current = window.setTimeout(() => {
+                                    longPressFiredRef.current = true;
+                                    onToggleAnchorHidden(loc.ayah);
+                                  }, 500);
+                                  return;
+                                }
+                                if (loc) {
+                                  longPressTimerRef.current = window.setTimeout(() => {
+                                    longPressFiredRef.current = true;
+                                    onPlayAyahAudio(loc.surah, loc.ayah);
+                                  }, 480);
+                                }
                               }}
                               onPointerUp={cancelLongPress}
                               onPointerLeave={cancelLongPress}
@@ -530,9 +601,25 @@ export function MushafCapsuleStage({
                                 {wordGlyphs}
                               </span>
                             </button>
-                            {ayahEndGlyph && (
+                            {ayahEndGlyph && loc && (
+                              <AyahMarkerButton
+                                surah={loc.surah}
+                                ayah={loc.ayah}
+                                isActiveSurah={isActiveSurah}
+                                glyph={ayahEndGlyph}
+                                audioState={
+                                  playingAyahKey === `${loc.surah}:${loc.ayah}`
+                                    ? 'playing'
+                                    : loadingAyahKey === `${loc.surah}:${loc.ayah}`
+                                      ? 'loading'
+                                      : 'idle'
+                                }
+                                onToggle={() => onToggleAyahAudio(loc.surah, loc.ayah)}
+                              />
+                            )}
+                            {ayahEndGlyph && !loc && (
                               <span
-                                aria-label={loc ? `نهاية الآية ${loc.ayah}` : 'نهاية الآية'}
+                                aria-label="نهاية الآية"
                                 className="mx-0.5 inline-block select-none font-inherit text-[#8C5A2B] dark:text-[#D4B483]"
                               >
                                 {ayahEndGlyph}
@@ -628,13 +715,19 @@ export function MushafCapsuleStage({
                       data-status={effectiveStatus ?? 'none'}
                       data-pause-prompt={isPausePrompt ? 'true' : 'false'}
                       onPointerDown={() => {
-                        if (!hifdhMode || !isFirstWordAnchor) return;
                         longPressFiredRef.current = false;
                         cancelLongPress();
+                        if (hifdhMode && isFirstWordAnchor) {
+                          longPressTimerRef.current = window.setTimeout(() => {
+                            longPressFiredRef.current = true;
+                            onToggleAnchorHidden(verse.ayah);
+                          }, 500);
+                          return;
+                        }
                         longPressTimerRef.current = window.setTimeout(() => {
                           longPressFiredRef.current = true;
-                          onToggleAnchorHidden(verse.ayah);
-                        }, 500);
+                          onPlayAyahAudio(chapter?.id ?? 1, verse.ayah);
+                        }, 480);
                       }}
                       onPointerUp={cancelLongPress}
                       onPointerLeave={cancelLongPress}
@@ -696,10 +789,34 @@ export function MushafCapsuleStage({
                   {lastIdx >= 0 ? (
                     <span className="whitespace-nowrap">
                       {renderToken(parsed.tokens[lastIdx], lastIdx)}
-                      <AyahMarker number={verse.ayah} />
+                      <AyahMarkerButton
+                        surah={chapter?.id ?? 1}
+                        ayah={verse.ayah}
+                        isActiveSurah
+                        audioState={
+                          playingAyahKey === `${chapter?.id ?? 1}:${verse.ayah}`
+                            ? 'playing'
+                            : loadingAyahKey === `${chapter?.id ?? 1}:${verse.ayah}`
+                              ? 'loading'
+                              : 'idle'
+                        }
+                        onToggle={() => onToggleAyahAudio(chapter?.id ?? 1, verse.ayah)}
+                      />
                     </span>
                   ) : (
-                    <AyahMarker number={verse.ayah} />
+                    <AyahMarkerButton
+                      surah={chapter?.id ?? 1}
+                      ayah={verse.ayah}
+                      isActiveSurah
+                      audioState={
+                        playingAyahKey === `${chapter?.id ?? 1}:${verse.ayah}`
+                          ? 'playing'
+                          : loadingAyahKey === `${chapter?.id ?? 1}:${verse.ayah}`
+                            ? 'loading'
+                            : 'idle'
+                      }
+                      onToggle={() => onToggleAyahAudio(chapter?.id ?? 1, verse.ayah)}
+                    />
                   )}{' '}
                 </span>
               );
@@ -746,6 +863,7 @@ export function MushafCapsuleStage({
         <div
           role="dialog"
           aria-label="تفاصيل تقييم الكلمة"
+          data-testid="word-review-popover"
           className="fixed inset-x-4 bottom-24 z-30 mx-auto max-w-md rounded-2xl border border-black/10 bg-[#FAF7F2] p-4 text-[#141413] shadow-2xl dark:border-white/14 dark:bg-[#141416] dark:text-[#F5F2EA]"
         >
           {(() => {
@@ -753,6 +871,14 @@ export function MushafCapsuleStage({
             const [ayahStr, wordStr] = activePopoverKey.split(':');
             const ayahNum = Number(ayahStr);
             const wordIdx = Number(wordStr);
+            const surahNum = chapter?.id ?? 1;
+            const ayahAudioKey = `${surahNum}:${ayahNum}`;
+            const isPlayingThisAyah =
+              playingAyahKey === ayahAudioKey || loadingAyahKey === ayahAudioKey;
+            const hasUnverifiedNotes = Boolean(
+              activeFeedbackItem?.notes.some((n) => n.unverified),
+            );
+
             return (
               <>
                 <div className="flex items-start justify-between gap-3">
@@ -816,6 +942,12 @@ export function MushafCapsuleStage({
                   </p>
                 )}
 
+                {hasUnverifiedNotes && (
+                  <p className="mt-2 text-[11px] leading-snug text-[#6B655B] dark:text-white/55">
+                    ملاحظة آلية أولية غير متحقق منها بعد — قد تخطئ، ولا تغني عن التلقي على الشيخ المتقن.
+                  </p>
+                )}
+
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -828,6 +960,39 @@ export function MushafCapsuleStage({
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>إعادة من هنا</span>
                   </button>
+                  <button
+                    type="button"
+                    data-testid="popover-listen-ayah-btn"
+                    onClick={() => onToggleAyahAudio(surahNum, ayahNum)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium text-[#141413] hover:bg-black/5 dark:border-white/15 dark:text-white/85 dark:hover:bg-white/10"
+                  >
+                    {isPlayingThisAyah ? (
+                      <>
+                        <Square className="h-3 w-3 fill-current" />
+                        <span>إيقاف التلاوة</span>
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="h-3.5 w-3.5" />
+                        <span>استماع للآية</span>
+                      </>
+                    )}
+                  </button>
+                  {status !== 'matched' && (
+                    <button
+                      type="button"
+                      data-testid="popover-dismiss-error-btn"
+                      onClick={() => {
+                        const target = activePopoverKey;
+                        setActivePopoverKey(null);
+                        onDismissWordFeedback(target);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium text-[#4A463E] hover:bg-black/5 dark:border-white/15 dark:text-white/80 dark:hover:bg-white/10"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      <span>تجاهل الملاحظة</span>
+                    </button>
+                  )}
                   {ayahNum < totalVersesCount && (
                     <button
                       type="button"

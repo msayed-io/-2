@@ -43,15 +43,53 @@ import {
   formatReadinessLabelAr,
   readCalibrationContext,
   resolveSessionHeads,
-  selectFastestContext,
+  selectOptimalContext,
   summarizeCalibrationStatuses,
   type EngineReadinessPhase,
+  type StreamingContextMode,
 } from '../engine/sessionConfig';
 
 export const ENGINE_HEADS = [...CORE_ENGINE_HEADS];
 
 const APP_VERSION = '1.0.0';
 const APP_BUILD = '1';
+
+const STORAGE_PRESET_KEY = 'murattal-preset';
+const STORAGE_OPTIN_KEY = 'murattal-optin-unverified';
+const STORAGE_CTX_MODE_KEY = 'murattal-context-mode';
+
+function readStoredPreset(): SitePreset {
+  try {
+    const v = localStorage.getItem(STORAGE_PRESET_KEY);
+    if (v === 'strict' || v === 'balanced' || v === 'sensitive' || v === 'very_sensitive') {
+      return v;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'strict';
+}
+
+function readStoredOptIn(): boolean {
+  try {
+    const v = localStorage.getItem(STORAGE_OPTIN_KEY);
+    if (v === 'false') return false;
+    if (v === 'true') return true;
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
+function readStoredContextMode(): StreamingContextMode {
+  try {
+    const v = localStorage.getItem(STORAGE_CTX_MODE_KEY);
+    if (v === 'fast' || v === 'accurate') return v;
+  } catch {
+    // ignore
+  }
+  return 'accurate';
+}
 
 let sharedClientPromise: Promise<TajweedClient> | null = null;
 let sharedModelPromise: Promise<TajweedModel> | null = null;
@@ -110,6 +148,7 @@ export interface AyahEvaluationRecord {
   ayah: number;
   refWordCount: number;
   displayWordCount: number;
+  refWordUnitCounts: number[];
   isCompleteAyah: boolean;
   result: EngineResult;
   calibrationStatus: {
@@ -184,7 +223,7 @@ function formatSdkError(err: unknown): { code: string | null; message: string } 
 
 export function useTajweedSession() {
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
-  const [loadingLabel, setLoadingLabel] = useState<string>('جارٍ تجهيز محرك التلاوة...');
+  const [loadingLabel, setLoadingLabel] = useState<string>('');
   const [downloadProgress, setDownloadProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState<{
     code: string | null;
@@ -220,6 +259,7 @@ export function useTajweedSession() {
 
   const [tracking, setTracking] = useState<LiveTrackingSnapshot | null>(null);
   const [lastTake, setLastTake] = useState<TakeEvaluationState | null>(null);
+  const [dismissedWordKeys, setDismissedWordKeys] = useState<Set<string>>(() => new Set());
   const [sampleAutoResult, setSampleAutoResult] = useState<{
     clipName: string;
     text: string;
@@ -227,18 +267,48 @@ export function useTajweedSession() {
     completedAt: string;
   } | null>(null);
 
-  const [preset, setPreset] = useState<SitePreset>('strict');
-  const [optInUnverified, setOptInUnverified] = useState<boolean>(false);
+  const [preset, setPresetState] = useState<SitePreset>(readStoredPreset);
+  const [optInUnverified, setOptInUnverifiedState] = useState<boolean>(readStoredOptIn);
+  const [contextMode, setContextModeState] = useState<StreamingContextMode>(readStoredContextMode);
+
+  const setPreset = useCallback((next: SitePreset) => {
+    setPresetState(next);
+    try {
+      localStorage.setItem(STORAGE_PRESET_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const setOptInUnverified = useCallback((next: boolean) => {
+    setOptInUnverifiedState(next);
+    try {
+      localStorage.setItem(STORAGE_OPTIN_KEY, String(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const setContextMode = useCallback((next: StreamingContextMode) => {
+    setContextModeState(next);
+    try {
+      localStorage.setItem(STORAGE_CTX_MODE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const clientRef = useRef<TajweedClient | null>(null);
   const modelRef = useRef<TajweedModel | null>(null);
+  const ensureReadyPromiseRef = useRef<Promise<{ client: TajweedClient; model: TajweedModel }> | null>(null);
   const sessionRef = useRef<TajweedSession | null>(null);
   const sessionHeadsRef = useRef<string[]>([...CORE_ENGINE_HEADS]);
   const selectedContextRef = useRef<string | null>(null);
   const selectedChunkMsRef = useRef<number>(320);
+  const contextModeRef = useRef<StreamingContextMode>(contextMode);
+  contextModeRef.current = contextMode;
   const lastRunContextRef = useRef<string | null>(null);
   const sampleRanRef = useRef(false);
-  const selfCheckRanRef = useRef(false);
   const selfCheckCancelRef = useRef(false);
   const selfCheckSessionRef = useRef<TajweedSession | null>(null);
   const closingSessionRef = useRef<Promise<void> | null>(null);
@@ -253,6 +323,19 @@ export function useTajweedSession() {
   const cancelBeforeOpenRef = useRef<boolean>(false);
   const micRef = useRef<Microphone | null>(null);
   const audioEnergyRef = useRef<number>(0);
+  const lastTakeRawRef = useRef<{
+    model: TajweedModel;
+    heads: TajweedHeads;
+    surah: number;
+    startAyah: number;
+    visitedAyahs: number[];
+    ayahSpansMs: Record<number, { startMs: number; endMs: number }>;
+    finalAlign: LiveAlignState | null;
+    contextNameUsed: string;
+    finalText: string;
+    clipName: string | null;
+    verses?: AyahVerse[];
+  } | null>(null);
 
   const runOriginCheck = useCallback(async () => {
     const key = (import.meta.env.VITE_QURANLAB_KEY as string | undefined)?.trim();
@@ -298,52 +381,18 @@ export function useTajweedSession() {
     }
   }, []);
 
-  const ensureReady = useCallback(async (): Promise<{ client: TajweedClient; model: TajweedModel }> => {
-    if (clientRef.current && modelRef.current) {
-      return { client: clientRef.current, model: modelRef.current };
-    }
-    setStatus('loading');
-    setError(null);
-    setLoadingLabel('جارٍ الاتصال بمختبر القرآن...');
-
-    const client = await getOrCreateClient();
-    clientRef.current = client;
-
-    setLoadingLabel('جارٍ تجهيز النموذج الصوتي محلياً...');
-    await client
-      .prefetch({
-        onProgress: (p) => {
-          setDownloadProgress({ done: p.bytesDone, total: p.bytesTotal });
-        },
-      })
-      .catch(() => {
-        // model() will surface exact TajweedError if offline
-      });
-
-    if (!sharedModelPromise) {
-      sharedModelPromise = client.model().catch((err) => {
-        sharedModelPromise = null;
-        throw err;
-      });
-    }
-    const model = await sharedModelPromise;
-    modelRef.current = model;
-    setDownloadProgress(null);
-    setSampleClips(model.sampleClips);
-
-    const declaredHeads = model.heads?.map((h) => h.name) ?? [];
-    const resolvedHeads = resolveSessionHeads(declaredHeads);
-    sessionHeadsRef.current = resolvedHeads;
-
-    const chosenCtx = selectFastestContext({
+  const applySelectedContext = useCallback((model: TajweedModel, mode: StreamingContextMode) => {
+    const calJson = model.calibration?.json as CalibrationData | undefined;
+    const chosenCtx = selectOptimalContext({
+      mode,
       availableContexts: model.contexts ?? [model.defaultContext],
       defaultContext: model.defaultContext,
+      calibrationDefaultContext: calJson?.default_context ?? null,
       chunkMs: (c) => model.chunkMs(c),
       calibrationContexts: model.calibration?.contexts ?? null,
     });
     selectedContextRef.current = chosenCtx.context;
     selectedChunkMsRef.current = chosenCtx.chunkMs;
-
     setModelInfo({
       id: model.id,
       version: model.version,
@@ -353,23 +402,73 @@ export function useTajweedSession() {
       availableContexts: [...(model.contexts ?? [model.defaultContext])],
       calibrationSha256: model.calibration?.sha256 ?? null,
       backendName: model.backend.name,
-      hasConfHead: resolvedHeads.includes('conf'),
+      hasConfHead: sessionHeadsRef.current.includes('conf'),
     });
+    return chosenCtx;
+  }, []);
 
-    if (model.reference && !model.reference.isDownloaded) {
-      setLoadingLabel('جارٍ تنزيل جدول الوحدات المرجعية للآيات...');
-      await model.reference.fetch().catch(() => {
-        // reference pack optional if unavailable
-      });
+  useEffect(() => {
+    if (modelRef.current) {
+      applySelectedContext(modelRef.current, contextMode);
+    }
+  }, [applySelectedContext, contextMode]);
+
+  const ensureReady = useCallback(async (): Promise<{ client: TajweedClient; model: TajweedModel }> => {
+    if (clientRef.current && modelRef.current) {
+      return { client: clientRef.current, model: modelRef.current };
+    }
+    if (ensureReadyPromiseRef.current) {
+      return ensureReadyPromiseRef.current;
     }
 
-    const d = await client.diagnose().catch(() => null);
-    if (d) setDiagnosis(d);
+    const job = (async () => {
+      setStatus('loading');
+      setError(null);
 
-    setStatus('ready');
-    setLoadingLabel('');
-    return { client, model };
-  }, []);
+      const client = await getOrCreateClient();
+      clientRef.current = client;
+
+      if (!sharedModelPromise) {
+        sharedModelPromise = client.model().catch((err) => {
+          sharedModelPromise = null;
+          throw err;
+        });
+      }
+      const model = await sharedModelPromise;
+      modelRef.current = model;
+      setDownloadProgress(null);
+      setSampleClips(model.sampleClips);
+
+      const declaredHeads = model.heads?.map((h) => h.name) ?? [];
+      const resolvedHeads = resolveSessionHeads(declaredHeads);
+      sessionHeadsRef.current = resolvedHeads;
+
+      applySelectedContext(model, contextModeRef.current);
+
+      // Flip ready immediately once model opens; fetch reference pack & diagnosis in parallel background
+      setStatus('ready');
+      setLoadingLabel('');
+
+      if (model.reference && !model.reference.isDownloaded) {
+        void model.reference.fetch().catch(() => {
+          // handled gracefully if fetched on demand
+        });
+      }
+      void client
+        .diagnose()
+        .then((d) => {
+          if (d) setDiagnosis(d);
+        })
+        .catch(() => {});
+
+      return { client, model };
+    })().finally(() => {
+      ensureReadyPromiseRef.current = null;
+    });
+
+    ensureReadyPromiseRef.current = job;
+    return job;
+  }, [applySelectedContext]);
 
   useEffect(() => {
     let active = true;
@@ -388,6 +487,48 @@ export function useTajweedSession() {
       active = false;
     };
   }, [ensureReady, runOriginCheck]);
+
+  const loadSingleAyahReference = useCallback(
+    async (
+      model: TajweedModel,
+      surah: number,
+      ayah: number,
+      verses?: AyahVerse[],
+    ): Promise<CachedAyahReference | null> => {
+      if (!model.reference) return null;
+      if (!model.reference.isDownloaded) {
+        await model.reference.fetch().catch(() => {});
+      }
+      const cacheKey = `${surah}:${ayah}`;
+      const existing = refCacheRef.current.get(cacheKey);
+      if (existing) return existing;
+
+      try {
+        const [refUnits, refWords, crossAyah] = await Promise.all([
+          model.reference.units(surah, ayah),
+          model.reference.words(surah, ayah),
+          model.reference.crossAyah(surah, ayah).catch(() => undefined),
+        ]);
+        const verseObj = verses?.find((v) => v.ayah === ayah);
+        const displayWordCount = verseObj
+          ? tokenizeUthmaniAyah(verseObj.text).phoneticWordCount
+          : refWords.length;
+
+        const entry: CachedAyahReference = {
+          ayah,
+          refUnits,
+          refWords,
+          crossAyah,
+          displayWordCount,
+        };
+        refCacheRef.current.set(cacheKey, entry);
+        return entry;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
 
   const loadAyahReferencesForRange = useCallback(
     async (
@@ -408,39 +549,22 @@ export function useTajweedSession() {
 
       const results: CachedAyahReference[] = [];
       for (let a = fromAyah; a <= toAyah; a++) {
-        const cacheKey = `${surah}:${a}`;
-        const cached = refCacheRef.current.get(cacheKey);
-        if (cached) {
-          results.push(cached);
-          continue;
-        }
-        try {
-          const [refUnits, refWords, crossAyah] = await Promise.all([
-            model.reference.units(surah, a),
-            model.reference.words(surah, a),
-            model.reference.crossAyah(surah, a).catch(() => undefined),
-          ]);
-          const verseObj = verses?.find((v) => v.ayah === a);
-          const displayWordCount = verseObj
-            ? tokenizeUthmaniAyah(verseObj.text).phoneticWordCount
-            : refWords.length;
-
-          const entry: CachedAyahReference = {
-            ayah: a,
-            refUnits,
-            refWords,
-            crossAyah,
-            displayWordCount,
-          };
-          refCacheRef.current.set(cacheKey, entry);
-          results.push(entry);
-        } catch {
-          // Stop fetching if reference pack unavailable for range
-        }
+        const entry = await loadSingleAyahReference(model, surah, a, verses);
+        if (entry) results.push(entry);
       }
       return results;
     },
-    [],
+    [loadSingleAyahReference],
+  );
+
+  /** Pre-warms nearby ayah references silently in background so mic tap starts instantaneously. */
+  const warmAyahReferences = useCallback(
+    (surah: number, ayah: number, verses?: AyahVerse[]) => {
+      const model = modelRef.current;
+      if (!model || !model.reference) return;
+      void loadAyahReferencesForRange(model, surah, ayah, verses);
+    },
+    [loadAyahReferencesForRange],
   );
 
   const evaluateWholeTake = useCallback(
@@ -497,14 +621,28 @@ export function useTajweedSession() {
         const optInList = collectOptInChecks(ctx, includeUnverified);
         const calibrationStatus = summarizeCalibrationStatuses(ctx);
 
-        // Determine unique ordered ayahs actually covered
-        const targetAyahs =
+        // Include only ayahs actually confirmed with settled speech (or startAyah) —
+        // ignore spurious trailing ayahs briefly touched by optimistic pending tokens.
+        const committedAyahs = new Set<number>([startAyah]);
+        if (finalAlign) {
+          for (const commit of Object.values(finalAlign.committedWords)) {
+            committedAyahs.add(commit.ayah);
+          }
+          committedAyahs.add(finalAlign.activeAyah);
+        }
+
+        const rawAyahs =
           visitedAyahs.length > 0
-            ? Array.from(new Set(visitedAyahs)).sort((a, b) => a - b)
+            ? Array.from(new Set(visitedAyahs)).filter(
+                (a) => a === startAyah || committedAyahs.has(a),
+              )
             : [startAyah];
+        const targetAyahs = rawAyahs.length > 0 ? rawAyahs.sort((a, b) => a - b) : [startAyah];
         const fromAyah = targetAyahs[0];
         const toAyah = targetAyahs[targetAyahs.length - 1];
         const isSingleAyah = targetAyahs.length === 1;
+
+        const resolveTokenName = (id: number) => model.tokens.name(id) ?? null;
 
         const ayahResults: AyahEvaluationRecord[] = [];
         const perAyahOutcome: Record<number, RecitedOutcome> = {};
@@ -512,28 +650,24 @@ export function useTajweedSession() {
         let totalMistakes = 0;
 
         for (const a of targetAyahs) {
-          const cacheKey = `${surah}:${a}`;
-          let cached = refCacheRef.current.get(cacheKey);
-          if (!cached) {
-            try {
-              const [refUnits, refWords] = await Promise.all([
-                model.reference.units(surah, a),
-                model.reference.words(surah, a),
-              ]);
-              const vObj = verses?.find((v) => v.ayah === a);
-              cached = {
-                ayah: a,
-                refUnits,
-                refWords,
-                displayWordCount: vObj ? tokenizeUthmaniAyah(vObj.text).phoneticWordCount : refWords.length,
-              };
-              refCacheRef.current.set(cacheKey, cached);
-            } catch {
-              continue;
-            }
+          const cached = await loadSingleAyahReference(model, surah, a, verses);
+          if (!cached) continue;
+
+          const spanMs = ayahSpansMs[a];
+          const windowMs = isSingleAyah
+            ? undefined
+            : spanMs
+              ? {
+                  startMs: Math.max(0, spanMs.startMs - 160),
+                  endMs: spanMs.endMs + 200,
+                }
+              : undefined;
+
+          // When multi-ayah, skip spurious extra ayahs with empty/micro span
+          if (!isSingleAyah && a !== startAyah && (!spanMs || spanMs.endMs - spanMs.startMs < 160)) {
+            continue;
           }
 
-          const windowMs = isSingleAyah ? undefined : ayahSpansMs[a];
           const engHeads = extractEngineHeadsWindow(heads, windowMs);
           if (!engHeads || engHeads.log_probs.frames < 1) continue;
 
@@ -543,12 +677,14 @@ export function useTajweedSession() {
             tokenName: (id) => model.tokens.name(id) ?? String(id),
           });
 
+          const lastWordThreshold = Math.max(0, cached.refWords.length - 1);
           const isCompleteAyah =
             clipName !== null ||
             !finalAlign ||
             a !== finalAlign.activeAyah ||
-            finalAlign.activeWordIndex >= Math.max(0, cached.refWords.length - 2);
+            (finalAlign.activeWordIndex >= lastWordThreshold && finalAlign.subwordProgress >= 0.65);
 
+          const refWordUnitCounts = cached.refWords.map((w) => w.units.length);
           const summary = summarizeAyahFeedback({
             ayah: a,
             refWordCount: cached.refWords.length,
@@ -556,6 +692,8 @@ export function useTajweedSession() {
             result,
             preset: activePreset,
             calibrationStatus,
+            tokenName: resolveTokenName,
+            refWordUnitCounts,
             isCompleteAyah,
           });
 
@@ -569,6 +707,7 @@ export function useTajweedSession() {
             ayah: a,
             refWordCount: cached.refWords.length,
             displayWordCount: cached.displayWordCount,
+            refWordUnitCounts,
             isCompleteAyah,
             result,
             calibrationStatus,
@@ -627,10 +766,22 @@ export function useTajweedSession() {
         setEvaluating(false);
       }
     },
-    [],
+    [loadSingleAyahReference],
   );
 
-  // Derived per-word feedback map updating instantaneously when preset changes
+  // Re-evaluate stored raw take instantaneously if user toggles optInUnverified in Settings
+  useEffect(() => {
+    const raw = lastTakeRawRef.current;
+    if (!raw || listening) return;
+    void evaluateWholeTake({
+      ...raw,
+      activePreset: preset,
+      includeUnverified: optInUnverified,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [optInUnverified]);
+
+  // Derived per-word feedback map updating instantaneously when preset or dismissed words change
   const wordFeedbackState = useMemo(() => {
     const byWordKey: Record<string, WordFeedbackItem> = {};
     const byAyah: Record<number, AyahFeedbackSummary> = {};
@@ -642,6 +793,8 @@ export function useTajweedSession() {
       return { byWordKey, byAyah, matchedCount, warningCount, missedCount };
     }
 
+    const resolveTokenName = (id: number) => modelRef.current?.tokens.name(id) ?? null;
+
     for (const rec of lastTake.ayahResults) {
       const summary = summarizeAyahFeedback({
         ayah: rec.ayah,
@@ -650,17 +803,61 @@ export function useTajweedSession() {
         result: rec.result,
         preset,
         calibrationStatus: rec.calibrationStatus,
+        tokenName: resolveTokenName,
+        refWordUnitCounts: rec.refWordUnitCounts,
         isCompleteAyah: rec.isCompleteAyah,
       });
-      byAyah[rec.ayah] = summary;
-      matchedCount += summary.matchedCount;
-      warningCount += summary.warningCount;
-      missedCount += summary.missedCount;
-      Object.assign(byWordKey, summary.words);
+
+      const filteredWords: Record<string, WordFeedbackItem> = {};
+      let aMatched = 0;
+      let aWarning = 0;
+      let aMissed = 0;
+
+      for (const [wKey, item] of Object.entries(summary.words)) {
+        if (dismissedWordKeys.has(wKey)) {
+          continue;
+        }
+        filteredWords[wKey] = item;
+        byWordKey[wKey] = item;
+        if (item.status === 'matched') aMatched++;
+        else if (item.status === 'warning') aWarning++;
+        else aMissed++;
+      }
+
+      byAyah[rec.ayah] = {
+        ...summary,
+        words: filteredWords,
+        matchedCount: aMatched,
+        warningCount: aWarning,
+        missedCount: aMissed,
+      };
+      matchedCount += aMatched;
+      warningCount += aWarning;
+      missedCount += aMissed;
     }
 
     return { byWordKey, byAyah, matchedCount, warningCount, missedCount };
-  }, [lastTake, preset]);
+  }, [dismissedWordKeys, lastTake, preset]);
+
+  const dismissWordFeedback = useCallback((wordKey: string) => {
+    setDismissedWordKeys((prev) => {
+      const next = new Set(prev);
+      next.add(wordKey);
+      return next;
+    });
+    setTracking((prev) => {
+      if (!prev) return prev;
+      const nextCommitted = { ...prev.committedWords };
+      if (nextCommitted[wordKey] && nextCommitted[wordKey] !== 'matched') {
+        delete nextCommitted[wordKey];
+      }
+      return {
+        ...prev,
+        skippedWordKeys: prev.skippedWordKeys.filter((k) => k !== wordKey),
+        committedWords: nextCommitted,
+      };
+    });
+  }, []);
 
   const toDisplayTrackingSnapshot = useCallback((state: LiveAlignState): LiveTrackingSnapshot => {
     const refCount = refCountByAyahRef.current.get(state.activeAyah) ?? 1;
@@ -704,7 +901,6 @@ export function useTajweedSession() {
     }
 
     const job = (async () => {
-      // Cancel any running silent self-check first so the model slot is guaranteed free
       selfCheckCancelRef.current = true;
       const scSession = selfCheckSessionRef.current;
       selfCheckSessionRef.current = null;
@@ -764,50 +960,89 @@ export function useTajweedSession() {
       setPendingTokens([]);
       setIsFinal(false);
       setLastTake(null);
+      lastTakeRawRef.current = null;
+      setDismissedWordKeys((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const k of next) {
+          const [aStr] = k.split(':');
+          if (Number(aStr) >= opts.ayah) next.delete(k);
+        }
+        return next;
+      });
 
       try {
         cancelBeforeOpenRef.current = false;
         finishPromiseRef.current = null;
+
+        // Synchronous immediate UI transition + parallel Microphone.open on user gesture
         if (!opts.from) {
           setListening(true);
           setActiveSource('mic');
         }
-        const { client, model } = await ensureReady();
+
+        const micPromise = opts.from ? Promise.resolve(null) : Microphone.open();
+        const readyPromise = ensureReady();
+
+        const [mic, { client, model }] = await Promise.all([micPromise, readyPromise]);
+        if (mic) micRef.current = mic;
 
         if (cancelBeforeOpenRef.current) {
+          if (mic) {
+            mic.close();
+            micRef.current = null;
+          }
           setListening(false);
           setActiveSource(null);
           return null;
         }
 
-        // Prepare phonetic reference timeline across the active Mushaf page/window
-        const refEntries = await loadAyahReferencesForRange(
-          model,
-          opts.surah,
-          opts.ayah,
-          opts.verses,
-        );
+        // Only await the starting ayah reference so the session opens immediately;
+        // pre-warm subsequent page ayahs asynchronously in background.
+        const primaryRef = await loadSingleAyahReference(model, opts.surah, opts.ayah, opts.verses);
+        const initialEntries: CachedAyahReference[] = [];
+        if (primaryRef) initialEntries.push(primaryRef);
+
+        // Collect any already-cached subsequent ayahs immediately without waiting
+        const maxAyah =
+          opts.verses && opts.verses.length > 0 ? opts.verses[opts.verses.length - 1].ayah : opts.ayah;
+        for (let a = opts.ayah + 1; a <= Math.min(maxAyah, opts.ayah + 9); a++) {
+          const cached = refCacheRef.current.get(`${opts.surah}:${a}`);
+          if (cached) initialEntries.push(cached);
+        }
+
         if (cancelBeforeOpenRef.current) {
+          if (mic) {
+            mic.close();
+            micRef.current = null;
+          }
           setListening(false);
           setActiveSource(null);
           return null;
         }
+
+        const applyEntriesToTimeline = (entries: CachedAyahReference[]) => {
+          for (const e of entries) {
+            displayCountByAyahRef.current.set(e.ayah, e.displayWordCount);
+            refCountByAyahRef.current.set(e.ayah, e.refWords.length);
+          }
+          return buildPhonemeTimeline(
+            entries
+              .slice()
+              .sort((a, b) => a.ayah - b.ayah)
+              .map((e) => ({
+                ayah: e.ayah,
+                words: e.refWords,
+                crossAyah: e.crossAyah,
+              })),
+          );
+        };
 
         displayCountByAyahRef.current.clear();
         refCountByAyahRef.current.clear();
-        for (const e of refEntries) {
-          displayCountByAyahRef.current.set(e.ayah, e.displayWordCount);
-          refCountByAyahRef.current.set(e.ayah, e.refWords.length);
-        }
-
-        const timeline = buildPhonemeTimeline(
-          refEntries.map((e) => ({
-            ayah: e.ayah,
-            words: e.refWords,
-            crossAyah: e.crossAyah,
-          })),
-        );
+        const timeline = applyEntriesToTimeline(initialEntries);
         timelineRef.current = timeline;
+
         const initAlign = createInitialAlignState(
           timeline,
           opts.ayah,
@@ -818,16 +1053,29 @@ export function useTajweedSession() {
         lastTokenSignatureRef.current = '';
         setTracking(toDisplayTrackingSnapshot(initAlign));
 
+        // Hydrate full range in background and merge smoothly into timeline
+        void loadAyahReferencesForRange(model, opts.surah, opts.ayah, opts.verses).then(
+          (fullEntries) => {
+            if (cancelBeforeOpenRef.current || fullEntries.length === 0) return;
+            const expanded = fullEntries.filter((e) => e.ayah >= opts.ayah);
+            if (expanded.length > initialEntries.length) {
+              timelineRef.current = applyEntriesToTimeline(expanded);
+            }
+          },
+        );
+
         setListening(true);
         setActiveSource(opts.from ? 'clip' : 'mic');
-
         audioEnergyRef.current = 0;
 
+        const calJson = model.calibration?.json as CalibrationData | undefined;
         const runContext =
           selectedContextRef.current ??
-          selectFastestContext({
+          selectOptimalContext({
+            mode: contextModeRef.current,
             availableContexts: model.contexts ?? [model.defaultContext],
             defaultContext: model.defaultContext,
+            calibrationDefaultContext: calJson?.default_context ?? null,
             chunkMs: (c) => model.chunkMs(c),
             calibrationContexts: model.calibration?.contexts ?? null,
           }).context;
@@ -837,7 +1085,6 @@ export function useTajweedSession() {
             : resolveSessionHeads(model.heads?.map((h) => h.name));
         lastRunContextRef.current = runContext;
 
-        let mic: Microphone | null = null;
         let session: TajweedSession;
 
         if (opts.from) {
@@ -849,14 +1096,8 @@ export function useTajweedSession() {
             backend: 'cpu',
           });
         } else {
-          mic = await Microphone.open();
-          micRef.current = mic;
-          if (cancelBeforeOpenRef.current) {
-            mic.close();
-            micRef.current = null;
-            setListening(false);
-            setActiveSource(null);
-            return null;
+          if (!mic) {
+            throw new Error('تعذر فتح الميكروفون.');
           }
           session = model.session({
             context: runContext,
@@ -953,7 +1194,10 @@ export function useTajweedSession() {
         setActiveSource(null);
 
         const finalAlign = alignStateRef.current;
-        const evalResult = await evaluateWholeTake({
+        const contextNameUsed =
+          lastRunContextRef.current ?? selectedContextRef.current ?? model.defaultContext;
+
+        lastTakeRawRef.current = {
           model,
           heads: wholeHeads,
           surah: opts.surah,
@@ -961,18 +1205,18 @@ export function useTajweedSession() {
           visitedAyahs: finalAlign?.visitedAyahs ?? [opts.ayah],
           ayahSpansMs: finalAlign?.ayahSpansMs ?? {},
           finalAlign,
-          contextNameUsed:
-            lastRunContextRef.current ??
-            selectedContextRef.current ??
-            model.defaultContext,
+          contextNameUsed,
           finalText: latestText,
           clipName: opts.from ? opts.from.name : null,
+          verses: opts.verses,
+        };
+
+        const evalResult = await evaluateWholeTake({
+          ...lastTakeRawRef.current,
           activePreset: preset,
           includeUnverified: optInUnverified,
-          verses: opts.verses,
         });
 
-        // Report recited ayah range cleanly (with calibrated outcome when available)
         try {
           if (evalResult.outcome) {
             session.reportRecited(opts.surah, evalResult.fromAyah, evalResult.toAyah, {
@@ -1015,6 +1259,7 @@ export function useTajweedSession() {
       evaluateWholeTake,
       listening,
       loadAyahReferencesForRange,
+      loadSingleAyahReference,
       optInUnverified,
       preset,
       runOriginCheck,
@@ -1038,6 +1283,8 @@ export function useTajweedSession() {
 
   const clearFeedback = useCallback(() => {
     setLastTake(null);
+    lastTakeRawRef.current = null;
+    setDismissedWordKeys(new Set());
     setHeardText('');
     setSettledTokens([]);
     setPendingTokens([]);
@@ -1111,134 +1358,95 @@ export function useTajweedSession() {
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [stop]);
 
-  // Silent background self-check: runs sampleClips[0] once when ready & idle to verify
-  // calibration integrity, context chunkMs, latency, and client.diagnose() in console.
-  // Yields immediately if the user starts reciting.
-  useEffect(() => {
-    if (status !== 'ready') return;
-    if (selfCheckRanRef.current) return;
-    if (listening || sessionRef.current) return;
-    const client = clientRef.current;
-    const model = modelRef.current;
-    const clip = sampleClips[0];
-    if (!client || !model || !clip) return;
+  /** Explicit diagnostic self-check runner (never occupies worker slot automatically on page load). */
+  const runSelfCheck = useCallback(async () => {
+    if (listening || sessionRef.current) return null;
+    const { client, model } = await ensureReady();
+    const clip = model.sampleClips[0];
+    if (!clip) return null;
 
-    selfCheckRanRef.current = true;
     selfCheckCancelRef.current = false;
+    const startedAt = performance.now();
+    let firstChunkMs: number | null = null;
+    let lastText = '';
+    const ctxName = selectedContextRef.current ?? model.defaultContext;
+    const ctxChunkMs = selectedChunkMsRef.current;
+    let session: TajweedSession | null = null;
 
-    const timer = window.setTimeout(() => {
-      if (selfCheckCancelRef.current || sessionRef.current) return;
+    try {
+      session = await model.listen({
+        from: clip,
+        context: ctxName,
+        heads: sessionHeadsRef.current,
+        pace: 'fast',
+        backend: 'cpu',
+      });
+      selfCheckSessionRef.current = session;
 
-      void (async () => {
-        const startedAt = performance.now();
-        let firstChunkMs: number | null = null;
-        let lastText = '';
-        const ctxName = selectedContextRef.current ?? model.defaultContext;
-        const ctxChunkMs = selectedChunkMsRef.current;
-        let session: TajweedSession | null = null;
+      if (selfCheckCancelRef.current) {
+        await session.cancel().catch(() => {});
+        selfCheckSessionRef.current = null;
+        return null;
+      }
 
-        try {
-          session = await model.listen({
-            from: clip,
-            context: ctxName,
-            heads: sessionHeadsRef.current,
-            pace: 'fast',
-            backend: 'cpu',
-          });
-          selfCheckSessionRef.current = session;
-
-          if (selfCheckCancelRef.current) {
-            await session.cancel().catch(() => {});
-            selfCheckSessionRef.current = null;
-            return;
-          }
-
-          for await (const chunk of session.chunks) {
-            if (selfCheckCancelRef.current) break;
-            if (firstChunkMs === null) {
-              firstChunkMs = Math.round(performance.now() - startedAt);
-            }
-            lastText = chunk.decoded.text;
-          }
-
-          if (selfCheckCancelRef.current) {
-            await session.cancel().catch(() => {});
-            selfCheckSessionRef.current = null;
-            return;
-          }
-
-          await session.finish().catch(() => {});
-          selfCheckSessionRef.current = null;
-          const totalDurationMs = Math.round(performance.now() - startedAt);
-
-          const diag = await client.diagnose().catch(() => null);
-          if (diag) setDiagnosis(diag);
-
-          const calData = model.calibration
-            ? (model.calibration.json as unknown as CalibrationData)
-            : null;
-          const resolvedCal = readCalibrationContext(calData, ctxName);
-          const calChecks = resolvedCal ? summarizeCalibrationStatuses(resolvedCal.context) : null;
-
-          const report: SelfCheckReport = {
-            clipName: clip.name,
-            context: ctxName,
-            chunkMs: ctxChunkMs,
-            firstChunkLatencyMs: firstChunkMs,
-            totalDurationMs,
-            calibrationPresent: Boolean(model.calibration),
-            calibrationSha256: model.calibration?.sha256 ?? null,
-            calibrationContextFound: Boolean(resolvedCal),
-            calibrationChecks: calChecks
-              ? {
-                  sites: calChecks.sites,
-                  madd: calChecks.madd,
-                  qalqalah: calChecks.qalqalah,
-                  gemination: calChecks.gemination,
-                }
-              : null,
-            heardPreview: lastText,
-            passed: Boolean(model.calibration && resolvedCal && lastText.length > 0),
-            completedAt: new Date().toISOString(),
-          };
-          setSelfCheck(report);
-
-          console.log('[QuranLab Self-Check] status:', report.passed ? 'OK' : 'WARN', {
-            clip: report.clipName,
-            context: report.context,
-            chunkMs: report.chunkMs,
-            firstChunkLatencyMs: report.firstChunkLatencyMs,
-            totalDurationMs: report.totalDurationMs,
-            calibrationSha256: report.calibrationSha256,
-            calibrationContextFound: report.calibrationContextFound,
-            calibrationChecks: report.calibrationChecks,
-            diagnose: diag
-              ? {
-                  sdk: diag.sdk,
-                  model: diag.model,
-                  context: diag.context,
-                  backend: diag.backend?.name ?? null,
-                  droppedChunks: diag.droppedChunks,
-                  lastError: diag.lastError,
-                }
-              : null,
-          });
-        } catch (err) {
-          if (session) {
-            await session.cancel().catch(() => {});
-          }
-          selfCheckSessionRef.current = null;
-          if (!selfCheckCancelRef.current) {
-            console.warn('[QuranLab Self-Check] skipped:', err instanceof Error ? err.message : String(err));
-          }
+      for await (const chunk of session.chunks) {
+        if (selfCheckCancelRef.current) break;
+        if (firstChunkMs === null) {
+          firstChunkMs = Math.round(performance.now() - startedAt);
         }
-      })();
-    }, 350);
+        lastText = chunk.decoded.text;
+      }
 
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [listening, sampleClips, status]);
+      if (selfCheckCancelRef.current) {
+        await session.cancel().catch(() => {});
+        selfCheckSessionRef.current = null;
+        return null;
+      }
+
+      await session.finish().catch(() => {});
+      selfCheckSessionRef.current = null;
+      const totalDurationMs = Math.round(performance.now() - startedAt);
+
+      const diag = await client.diagnose().catch(() => null);
+      if (diag) setDiagnosis(diag);
+
+      const calData = model.calibration
+        ? (model.calibration.json as unknown as CalibrationData)
+        : null;
+      const resolvedCal = readCalibrationContext(calData, ctxName);
+      const calChecks = resolvedCal ? summarizeCalibrationStatuses(resolvedCal.context) : null;
+
+      const report: SelfCheckReport = {
+        clipName: clip.name,
+        context: ctxName,
+        chunkMs: ctxChunkMs,
+        firstChunkLatencyMs: firstChunkMs,
+        totalDurationMs,
+        calibrationPresent: Boolean(model.calibration),
+        calibrationSha256: model.calibration?.sha256 ?? null,
+        calibrationContextFound: Boolean(resolvedCal),
+        calibrationChecks: calChecks
+          ? {
+              sites: calChecks.sites,
+              madd: calChecks.madd,
+              qalqalah: calChecks.qalqalah,
+              gemination: calChecks.gemination,
+            }
+          : null,
+        heardPreview: lastText,
+        passed: Boolean(model.calibration && resolvedCal && lastText.length > 0),
+        completedAt: new Date().toISOString(),
+      };
+      setSelfCheck(report);
+      return report;
+    } catch {
+      if (session) {
+        await session.cancel().catch(() => {});
+      }
+      selfCheckSessionRef.current = null;
+      return null;
+    }
+  }, [ensureReady, listening]);
 
   useEffect(() => {
     if (!import.meta.env.DEV) return;
@@ -1250,7 +1458,6 @@ export function useTajweedSession() {
     if (!clip) return;
 
     sampleRanRef.current = true;
-    selfCheckRanRef.current = true;
     void runTake({ surah: 1, ayah: 1, from: clip }).then((res) => {
       if (res) {
         console.log('[quranlab-sample] text:', res.text);
@@ -1303,8 +1510,13 @@ export function useTajweedSession() {
     setPreset,
     optInUnverified,
     setOptInUnverified,
+    contextMode,
+    setContextMode,
     setManualCursor,
+    dismissWordFeedback,
+    warmAyahReferences,
     clearFeedback,
+    runSelfCheck,
     startMic: (surah: number, ayah: number, verses?: AyahVerse[], startWordIndex?: number) =>
       runTake({ surah, ayah, verses, startWordIndex }),
     playSampleClip: (

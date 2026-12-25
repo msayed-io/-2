@@ -229,18 +229,6 @@ export function VoiceOrb({
         <Mic className="h-[17px] w-[17px]" strokeWidth={2.1} />
       </span>
 
-      {(state === 'listen' || state === 'think') && (
-        <span
-          dir="rtl"
-          data-testid="voice-orb-status-label"
-          className={`pointer-events-none relative z-10 inline-flex items-center justify-center rounded-full px-2.5 py-0.5 select-none whitespace-nowrap text-[11px] font-bold leading-none bg-[#FAF7F2]/88 text-[#141413] dark:bg-[#0B0C0E]/78 dark:text-[#F5F2EA] ${
-            state === 'listen' ? 'ml-9 mr-2' : ''
-          }`}
-        >
-          {readinessLabelAr ?? (state === 'listen' ? 'يستمع' : 'يعالج')}
-        </span>
-      )}
-
       <span className="voice-orb-stop" aria-hidden="true" />
     </button>
   );

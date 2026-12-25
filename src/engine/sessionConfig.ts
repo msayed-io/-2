@@ -94,6 +94,82 @@ export function selectFastestContext(params: {
   };
 }
 
+export type StreamingContextMode = 'accurate' | 'fast';
+
+/**
+ * Selects the best calibrated streaming context for the chosen mode:
+ * - 'accurate' (default): prefers `calibrationDefaultContext` (e.g. c16_l128) or
+ *   `defaultContext` present in `calibrationContexts`, yielding longer acoustic
+ *   left-context for lower false-positive rates on Madd, Qalqalah, and Harakat.
+ * - 'fast': delegates to `selectFastestContext` for minimum chunk latency.
+ */
+export function selectOptimalContext(params: {
+  mode: StreamingContextMode;
+  availableContexts: readonly string[];
+  defaultContext: string;
+  calibrationDefaultContext?: string | null;
+  chunkMs: (context: string) => number;
+  calibrationContexts?: readonly string[] | null;
+}): SelectedContextInfo {
+  const {
+    mode,
+    availableContexts,
+    defaultContext,
+    calibrationDefaultContext,
+    chunkMs,
+    calibrationContexts,
+  } = params;
+
+  if (mode === 'fast') {
+    return selectFastestContext({
+      availableContexts,
+      defaultContext,
+      chunkMs,
+      calibrationContexts,
+    });
+  }
+
+  const availSet = new Set(availableContexts);
+  const calSet =
+    calibrationContexts && calibrationContexts.length > 0
+      ? new Set(calibrationContexts)
+      : null;
+
+  const isEligible = (name: string | null | undefined): name is string =>
+    Boolean(name && availSet.has(name) && (!calSet || calSet.has(name)));
+
+  const candidates = [
+    calibrationDefaultContext,
+    defaultContext,
+    'c16_l128',
+    'c16_l256',
+    'c16_l64',
+    'c24_l256',
+  ];
+
+  for (const cand of candidates) {
+    if (isEligible(cand)) {
+      const ms = safeChunkMs(chunkMs, cand);
+      const absoluteFastestMs = Math.min(
+        ...Array.from(availSet).map((c) => safeChunkMs(chunkMs, c)),
+      );
+      return {
+        context: cand,
+        chunkMs: ms,
+        isFastest: ms <= absoluteFastestMs,
+        calibrated: calSet ? calSet.has(cand) : false,
+      };
+    }
+  }
+
+  return selectFastestContext({
+    availableContexts,
+    defaultContext,
+    chunkMs,
+    calibrationContexts,
+  });
+}
+
 function safeChunkMs(fn: (ctx: string) => number, ctx: string): number {
   try {
     const val = fn(ctx);

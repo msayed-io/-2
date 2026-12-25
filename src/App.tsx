@@ -36,11 +36,19 @@ import {
   PRESET_LABELS_AR,
   toArabicIndic,
 } from './engine/labelsAr';
+import type { StreamingContextMode } from './engine/sessionConfig';
 import type { SitePreset } from './engine/types';
 import { useQcfFont, useQcfPackManager } from './hooks/useQcfFont';
 import { useTajweedSession } from './hooks/useTajweedSession';
 import { MushafLayoutService } from './services/MushafLayoutService';
 import { QCF_TOTAL_PAGES } from './services/qcfPackConfig';
+import {
+  RECITERS,
+  readStoredReciterId,
+  saveStoredReciterId,
+  useAyahAudioPlayer,
+  type ReciterId,
+} from './services/quranAudioService';
 
 type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'fonts';
 
@@ -71,10 +79,19 @@ export default function App() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [hifdhSummary, setHifdhSummary] = useState<HifdhSessionSummary | null>(null);
   const [awaitingHifdhSummary, setAwaitingHifdhSummary] = useState<boolean>(false);
+  const [reciterId, setReciterIdState] = useState<ReciterId>(readStoredReciterId);
+  const [selfCheckRunning, setSelfCheckRunning] = useState<boolean>(false);
 
   const prevListeningRef = useRef<boolean>(false);
   const sdk = useTajweedSession();
   const qcfPack = useQcfPackManager();
+  const ayahAudio = useAyahAudioPlayer(chapters, reciterId);
+
+  const handleChangeReciter = (next: ReciterId) => {
+    ayahAudio.stop();
+    setReciterIdState(next);
+    saveStoredReciterId(next);
+  };
 
   useEffect(() => {
     const root = document.documentElement;
@@ -117,6 +134,12 @@ export default function App() {
       active = false;
     };
   }, [selectedSurah]);
+
+  // Background pre-warm phonetic references for the active page so mic opening hits 0ms cache
+  useEffect(() => {
+    if (sdk.status !== 'ready' || verses.length === 0) return;
+    sdk.warmAyahReferences(selectedSurah, selectedAyah, verses);
+  }, [sdk.status, sdk.warmAyahReferences, selectedAyah, selectedSurah, verses]);
 
   // Sync revealedKeys continuously from settled liveAligner words while listening
   useEffect(() => {
@@ -234,7 +257,7 @@ export default function App() {
 
   const orbState: VoiceOrbState = sdk.listening
     ? 'listen'
-    : sdk.evaluating || sdk.status === 'loading'
+    : sdk.evaluating
       ? 'think'
       : 'idle';
 
@@ -278,6 +301,7 @@ export default function App() {
   }, []);
 
   const handleSelectSurah = (id: number) => {
+    ayahAudio.stop();
     sdk.clearFeedback();
     resetHifdhSession();
     setHiddenAnchorAyahs(new Set());
@@ -289,6 +313,7 @@ export default function App() {
   };
 
   const handleSelectPage = (pageNumber: number) => {
+    ayahAudio.stop();
     const clamped = Math.max(1, Math.min(QCF_TOTAL_PAGES, Math.trunc(pageNumber)));
     const match = chapters.find((c) => clamped >= c.pages[0] && clamped <= c.pages[1]);
     if (!match) return;
@@ -325,6 +350,7 @@ export default function App() {
   };
 
   const handleSelectSurahAyah = (surah: number, ayah: number, wordIndex: number) => {
+    ayahAudio.stop();
     sdk.clearFeedback();
     resetHifdhSession();
     setHiddenAnchorAyahs(new Set());
@@ -375,24 +401,21 @@ export default function App() {
       void sdk.stop();
       return;
     }
-    if (sdk.evaluating || sdk.status === 'loading') return;
+    if (sdk.evaluating) return;
+    ayahAudio.stop();
     const startWord =
       sdk.tracking?.activeAyah === selectedAyah ? sdk.tracking.activeWordIndex : 0;
     void sdk.startMic(selectedSurah, selectedAyah, verses, startWord);
   };
 
   const handleRetryHifdh = () => {
+    ayahAudio.stop();
     sdk.clearFeedback();
     resetHifdhSession();
     setSelectedAyah(1);
     sdk.setManualCursor(1, 0);
     void sdk.startMic(selectedSurah, 1, verses, 0);
   };
-
-  const progressPct =
-    sdk.downloadProgress && sdk.downloadProgress.total > 0
-      ? Math.min(100, Math.round((sdk.downloadProgress.done / sdk.downloadProgress.total) * 100))
-      : null;
 
   return (
     <div className="relative h-dvh w-full overflow-hidden bg-[#FBF8F1] text-[#141413] dark:bg-black dark:text-[#F5F2EA]">
@@ -479,6 +502,17 @@ export default function App() {
           hintedKeys={hintedKeys}
           hiddenAnchorAyahs={hiddenAnchorAyahs}
           pausePromptWordKey={pausePromptWordKey}
+          playingAyahKey={ayahAudio.playingAyahKey}
+          loadingAyahKey={ayahAudio.loadingAyahKey}
+          onToggleAyahAudio={(surah, ayah) => {
+            if (sdk.listening) void sdk.stop();
+            ayahAudio.toggleAyah(surah, ayah);
+          }}
+          onPlayAyahAudio={(surah, ayah) => {
+            if (sdk.listening) void sdk.stop();
+            ayahAudio.playAyah(surah, ayah);
+          }}
+          onDismissWordFeedback={sdk.dismissWordFeedback}
           onSelectAyah={handleSelectAyah}
           onSelectPage={handleSelectPage}
           onSelectSurahAyah={handleSelectSurahAyah}
@@ -492,6 +526,7 @@ export default function App() {
             sdk.setManualCursor(nextAyah, 0);
           }}
           onRetryFromWord={(ayah, wordIndex) => {
+            ayahAudio.stop();
             sdk.clearFeedback();
             setExplicitPage(null);
             setSelectedAyah(ayah);
@@ -502,22 +537,27 @@ export default function App() {
         />
       </main>
 
-      {/* Transient Compact Status Pills (below header on mobile so Surah title never overlaps) */}
+      {/* Transient Non-Idle Alerts Only (re-anchor notice or audio playback failure) */}
       <div className="pointer-events-none fixed inset-x-4 top-[68px] z-30 flex flex-col items-center gap-2 sm:top-3.5">
-        {sdk.status === 'loading' && (
-          <div className="pointer-events-auto flex w-auto max-w-xs items-center justify-between gap-3 rounded-full border border-black/10 bg-[#FAF7F2]/95 px-4 py-1.5 text-[11px] text-[#4A463E] shadow-lg backdrop-blur-sm dark:border-white/14 dark:bg-[#141416]/95 dark:text-white/85">
-            <span className="truncate">{sdk.loadingLabel}</span>
-            {progressPct !== null && (
-              <span dir="ltr" className="tabular-nums shrink-0 font-semibold">
-                {progressPct}%
-              </span>
-            )}
-          </div>
-        )}
-
         {sdk.tracking?.reanchored && (
           <div className="rounded-full border border-[#3B82F6]/30 bg-[#141416] px-3.5 py-1 text-[11px] font-medium text-[#93C5FD] shadow">
             تمت متابعة التلاوة عند الآية {toArabicIndic(sdk.tracking.activeAyah)}
+          </div>
+        )}
+        {ayahAudio.audioError && (
+          <div
+            role="status"
+            className="pointer-events-auto flex items-center gap-2 rounded-full border border-[#EF4444]/35 bg-[#FAF7F2] px-3.5 py-1 text-[11px] text-[#991B1B] shadow-md dark:bg-[#1A1212] dark:text-[#FCA5A5]"
+          >
+            <span>{ayahAudio.audioError}</span>
+            <button
+              type="button"
+              onClick={ayahAudio.clearAudioError}
+              aria-label="إغلاق تنبيه الصوت"
+              className="rounded-full p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              <X className="h-3 w-3" />
+            </button>
           </div>
         )}
       </div>
@@ -585,7 +625,7 @@ export default function App() {
         readinessLabelAr={sdk.readinessLabelAr}
         activeSource={sdk.activeSource}
         audioEnergyRef={sdk.audioEnergyRef}
-        disabled={sdk.status === 'loading'}
+        disabled={sdk.evaluating}
         hifdhMode={hifdhMode}
         canPrevAyah={Boolean(currentChapter && selectedAyah > 1 && !sdk.listening)}
         canNextAyah={Boolean(
@@ -647,6 +687,28 @@ export default function App() {
             <section className="space-y-4 rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
+                  <h2 className="text-sm font-bold">القارئ المعتمد للاستماع</h2>
+                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                    يُستخدم عند الضغط على رقم الآية أو الضغط المطوّل على أي كلمة
+                  </p>
+                </div>
+                <select
+                  aria-label="اختيار القارئ"
+                  data-testid="reciter-select"
+                  value={reciterId}
+                  onChange={(e) => handleChangeReciter(e.target.value as ReciterId)}
+                  className="cursor-pointer rounded-full border border-black/12 bg-white px-4 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
+                >
+                  {RECITERS.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.nameAr} — {r.styleAr}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 dark:border-white/10">
+                <div>
                   <h2 className="text-sm font-bold">دقة التقييم المعاير</h2>
                   <p className="text-[11px] text-[#6B655B] dark:text-white/55">
                     يُطبّق فوريّاً على الملاحظات والتنبيهات المسجّلة
@@ -654,6 +716,7 @@ export default function App() {
                 </div>
                 <select
                   aria-label="مستوى الدقة"
+                  data-testid="preset-select"
                   value={sdk.preset}
                   onChange={(e) => sdk.setPreset(e.target.value as SitePreset)}
                   className="cursor-pointer rounded-full border border-black/12 bg-white px-4 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
@@ -668,15 +731,40 @@ export default function App() {
                 </select>
               </div>
 
-              <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
-                <span>إظهار الفحوص غير المتحقق منها بعد</span>
-                <input
-                  type="checkbox"
-                  checked={sdk.optInUnverified}
-                  onChange={(e) => sdk.setOptInUnverified(e.target.checked)}
-                  className="h-4 w-4 accent-[#63b3ff]"
-                />
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 dark:border-white/10">
+                <div>
+                  <h2 className="text-sm font-bold">وضع سياق النموذج</h2>
+                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                    اختيار التوازن بين عمق السياق الصوتي وسرعة التدفق اللحظي
+                  </p>
+                </div>
+                <select
+                  aria-label="وضع سياق النموذج"
+                  data-testid="context-mode-select"
+                  value={sdk.contextMode}
+                  onChange={(e) => sdk.setContextMode(e.target.value as StreamingContextMode)}
+                  className="cursor-pointer rounded-full border border-black/12 bg-white px-4 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
+                >
+                  <option value="accurate">دقيق ومتوازن (التجويد والحركات)</option>
+                  <option value="fast">استجابة فورية (أسرع تدفق)</option>
+                </select>
+              </div>
+
+              <div className="border-t border-black/8 pt-3 dark:border-white/10">
+                <label className="flex cursor-pointer items-center justify-between gap-3 text-xs">
+                  <span className="font-medium">إظهار الفحوص الآلية غير المتحقق منها بعد</span>
+                  <input
+                    type="checkbox"
+                    data-testid="optin-unverified-toggle"
+                    checked={sdk.optInUnverified}
+                    onChange={(e) => sdk.setOptInUnverified(e.target.checked)}
+                    className="h-4 w-4 accent-[#63b3ff]"
+                  />
+                </label>
+                <p className="mt-1 text-[11px] leading-snug text-[#6B655B] dark:text-white/55">
+                  تُظهر تنبيهات التشكيل والمد والقلقلة والشدة أوليّاً، وقد تخطئ ولا تغني عن التلقي على الشيخ المتقن.
+                </p>
+              </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
                 <div>
@@ -754,6 +842,11 @@ export default function App() {
               modelInfo={sdk.modelInfo}
               selfCheck={sdk.selfCheck}
               onRefresh={() => void sdk.refreshDiagnosis()}
+              selfCheckRunning={selfCheckRunning}
+              onRunSelfCheck={() => {
+                setSelfCheckRunning(true);
+                void sdk.runSelfCheck().finally(() => setSelfCheckRunning(false));
+              }}
             />
           </div>
         </SheetOverlay>

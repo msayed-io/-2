@@ -1,4 +1,4 @@
-import { RefreshCw } from 'lucide-react';
+import { Play, RefreshCw } from 'lucide-react';
 import type { TajweedDiagnosis } from '@quran-lab/tajweedformer';
 import type { OriginCheckResult, SelfCheckReport } from '../hooks/useTajweedSession';
 
@@ -18,6 +18,8 @@ interface DiagnosticsViewProps {
   } | null;
   selfCheck: SelfCheckReport | null;
   onRefresh: () => void;
+  onRunSelfCheck?: () => void;
+  selfCheckRunning?: boolean;
 }
 
 export function DiagnosticsView({
@@ -26,6 +28,8 @@ export function DiagnosticsView({
   modelInfo,
   selfCheck,
   onRefresh,
+  onRunSelfCheck,
+  selfCheckRunning,
 }: DiagnosticsViewProps) {
   return (
     <div className="space-y-4">
@@ -38,14 +42,27 @@ export function DiagnosticsView({
             بيانات حية من التقرير التشخيصي الرسمي لحزمة TajweedFormer SDK 4.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/12 px-3.5 py-1.5 text-xs font-medium text-[#141413] hover:bg-black/5 dark:border-white/15 dark:text-white/85 dark:hover:bg-white/10"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>تحديث التقرير</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onRunSelfCheck && (
+            <button
+              type="button"
+              disabled={selfCheckRunning}
+              onClick={onRunSelfCheck}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/12 px-3.5 py-1.5 text-xs font-medium text-[#141413] hover:bg-black/5 disabled:opacity-45 dark:border-white/15 dark:text-white/85 dark:hover:bg-white/10"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>{selfCheckRunning ? 'جارٍ الفحص...' : 'فحص المعايرة والعيّنة'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-black/12 px-3.5 py-1.5 text-xs font-medium text-[#141413] hover:bg-black/5 dark:border-white/15 dark:text-white/85 dark:hover:bg-white/10"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>تحديث التقرير</span>
+          </button>
+        </div>
       </div>
 
       <section className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">

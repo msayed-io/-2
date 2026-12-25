@@ -6,6 +6,7 @@ import {
   readCalibrationContext,
   resolveSessionHeads,
   selectFastestContext,
+  selectOptimalContext,
   summarizeCalibrationStatuses,
 } from './sessionConfig';
 import type { CalibrationData } from './types';
@@ -34,6 +35,34 @@ test('selectFastestContext prefers calibrated context over faster uncalibrated c
   assert.equal(res.chunkMs, 320);
   assert.equal(res.isFastest, false);
   assert.equal(res.calibrated, true);
+});
+
+test('selectOptimalContext chooses calibration default (c16_l128) in accurate mode and lowest latency in fast mode', () => {
+  const chunkMs = (c: string) => (c === 'c16_l64' ? 160 : 320);
+  const avail = ['c16_l64', 'c16_l128', 'c16_l256'];
+  const cal = ['c16_l64', 'c16_l128', 'c16_l256'];
+
+  const acc = selectOptimalContext({
+    mode: 'accurate',
+    availableContexts: avail,
+    defaultContext: 'c16_l128',
+    calibrationDefaultContext: 'c16_l128',
+    chunkMs,
+    calibrationContexts: cal,
+  });
+  assert.equal(acc.context, 'c16_l128');
+  assert.equal(acc.calibrated, true);
+
+  const fast = selectOptimalContext({
+    mode: 'fast',
+    availableContexts: avail,
+    defaultContext: 'c16_l128',
+    calibrationDefaultContext: 'c16_l128',
+    chunkMs,
+    calibrationContexts: cal,
+  });
+  assert.equal(fast.context, 'c16_l64');
+  assert.equal(fast.chunkMs, 160);
 });
 
 test('resolveSessionHeads includes core engine heads plus conf when declared', () => {

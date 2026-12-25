@@ -21,18 +21,9 @@ interface BottomControlCapsuleProps {
   onOpenSettings: () => void;
 }
 
-const DOT_TONES: Record<EngineReadinessPhase, string> = {
-  ready: 'bg-[#10B981]',
-  listening: 'bg-[#10B981] animate-pulse',
-  processing: 'bg-[#F59E0B] animate-pulse',
-  loading: 'bg-[#9CA3AF] animate-pulse',
-  error: 'bg-[#EF4444]',
-};
-
 /**
  * Sleek classic rounded bottom capsule bar (solid matte charcoal/ivory without glassmorphism/glow
- * on the outer bar) housing the exact VoiceOrb, clear readiness state (جاهز / يستمع / يعالج),
- * and an icon-only Eye/EyeOff Hifdh toggle beside it.
+ * on the outer bar) housing the clean VoiceOrb and an icon-only Eye/EyeOff Hifdh toggle beside it.
  */
 export function BottomControlCapsule({
   orbState,
@@ -101,18 +92,7 @@ export function BottomControlCapsule({
             <ChevronRight className="h-[18px] w-[18px]" />
           </button>
 
-          {/* Compact Readiness Status Tag when idle (hidden during think/listen where VoiceOrb shows it directly) */}
-          {orbState === 'idle' && (
-            <div
-              data-testid="capsule-readiness"
-              className="hidden shrink-0 items-center gap-1.5 px-1.5 text-[11px] font-medium text-[#4A463E] sm:inline-flex dark:text-white/70"
-            >
-              <span className={`h-1.5 w-1.5 rounded-full ${DOT_TONES[readinessPhase]}`} aria-hidden="true" />
-              <span>{readinessLabelAr}</span>
-            </div>
-          )}
-
-          {/* Clean Mic Trigger / Think Capsule */}
+          {/* Clean Mic Trigger / Active Capsule */}
           <div className="shrink-0">
             <VoiceOrb
               state={orbState}

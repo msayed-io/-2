@@ -147,3 +147,131 @@ test('summarizeAyahFeedback produces zero false flags on a completely silent tak
   assert.equal(summary.warningCount, 0);
   assert.equal(summary.outcome.correct, true);
 });
+
+test('summarizeAyahFeedback explains vowel_sub, cons_sub, madd, and qalqalah in clear Arabic without raw label codes', () => {
+  const res = makeBaseResult();
+  res.sites = [
+    {
+      i: 0,
+      window: [4, 31],
+      word: 0,
+      classes: {
+        vowel_sub: {
+          alternative: [4, 32],
+          llr_log_probs: 4.5,
+          llr_inter1: 4.1,
+          fused: 4.3,
+          label: 'sub1:i',
+        },
+      },
+      flagged: {
+        strict: { classes: ['vowel_sub'], site_class: 'vowel_sub' },
+        balanced: { classes: ['vowel_sub'], site_class: 'vowel_sub' },
+      },
+    },
+    {
+      i: 5,
+      window: [3, 31],
+      word: 1,
+      classes: {
+        cons_sub: {
+          alternative: [25, 31],
+          llr_log_probs: 5.2,
+          llr_inter1: 4.8,
+          fused: 5.0,
+          label: 'sub0:m',
+        },
+      },
+      flagged: {
+        strict: { classes: ['cons_sub'], site_class: 'cons_sub' },
+        balanced: { classes: ['cons_sub'], site_class: 'cons_sub' },
+      },
+    },
+  ];
+  res.madd.items = [
+    {
+      i: 8,
+      class: 'muttasil45',
+      scoring: [4, 5],
+      aared_at_stop: false,
+      ratio: 1.1,
+      count: { strict: 2, balanced: 2 },
+      flagged: { strict: true, balanced: true },
+    },
+  ];
+  res.qalqalah = [
+    {
+      i: 11, // ref letter 12 -> ز or let's pick 22=ق on path
+      p_qalqalah: 0.1,
+      flagged: { strict: true, balanced: false },
+    },
+  ];
+  res.path[11] = 22; // ق
+
+  const summary = summarizeAyahFeedback({
+    ayah: 1,
+    refWordCount: 3,
+    displayWordCount: 3,
+    result: res,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: { vowel_sub: 'validated', cons_sub: 'validated' },
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    isCompleteAyah: false,
+  });
+
+  const w0Notes = summary.words['1:0'].notes;
+  assert.ok(w0Notes[0].titleAr.includes('تبديل الحركة'));
+  assert.ok(w0Notes[0].titleAr.includes('الفتحة'));
+  assert.ok(w0Notes[0].titleAr.includes('الكسرة'));
+  assert.ok(!w0Notes[0].detailAr.includes('sub1:i'));
+  assert.ok(!w0Notes[0].detailAr.includes('قراءة النموذج'));
+
+  const w1 = summary.words['1:1'];
+  assert.equal(w1.status, 'missed');
+  assert.ok(w1.notes[0].titleAr.includes('إبدال حرف'));
+  assert.ok(w1.notes.some((n) => n.titleAr.includes('تقصير') && n.ruleCategory === 'madd'));
+  assert.ok(!w1.notes[0].detailAr.includes('sub0:m'));
+});
+
+test('summarizeAyahFeedback skips short 1-2 phoneme particles omitted only by Viterbi collapse', () => {
+  const res = makeBaseResult();
+  res.sites = [];
+  res.gemination = [];
+  res.madd.items = [];
+  res.qalqalah = [];
+  // Mark word 0 as 1 phoneme omitted inside an incomplete take
+  res.path = [4, 2, 23, 23, 34, 26, 32];
+  res.path_word = [0, 1, 1, 1, 1, 1, 1];
+  res.spans = [
+    [0, -1, -1],
+    [1, 5, 8],
+    [2, 8, 10],
+    [3, 10, 12],
+    [4, 12, 16],
+    [5, 16, 19],
+    [6, 19, 22],
+  ];
+
+  const summary = summarizeAyahFeedback({
+    ayah: 2,
+    refWordCount: 2,
+    displayWordCount: 2,
+    refWordUnitCounts: [2, 6],
+    result: res,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: {},
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    isCompleteAyah: true,
+  });
+
+  assert.equal(summary.words['2:0']?.status, 'matched');
+  assert.equal(summary.missedCount, 0);
+});

@@ -9,17 +9,21 @@
 import type { RecitedOutcome, TajweedHeads } from '@quran-lab/tajweedformer';
 import { mapRefWordToDisplayWordIndex } from './liveAligner';
 import {
+  describeRawLabelTokenAr,
+  describeUnitAr,
   MADD_CLASS_LABELS_AR,
   SITE_CLASS_LABELS_AR,
   toArabicIndic,
 } from './labelsAr';
 import type {
+  AlternativeResult,
   EngineHeads,
   EngineResult,
   HeadTensor,
   MaddPreset,
   SiteClass,
   SitePreset,
+  SiteResult,
   WordPreset,
 } from './types';
 
@@ -53,6 +57,107 @@ export interface AyahFeedbackSummary {
 
 const SEVERE_SITE_CLASSES = new Set<SiteClass>(['cons_sub', 'cons_del']);
 
+function formatSiteDiagnosisAr(
+  site: SiteResult,
+  cls: SiteClass,
+  detail: AlternativeResult | undefined,
+  tokenName?: (id: number) => string | null,
+): { titleAr: string; detailAr: string } {
+  const baseConsId = site.window[0];
+  const baseConsName = describeUnitAr(baseConsId, tokenName?.(baseConsId) ?? null);
+  const alt = detail?.alternative ?? [];
+  const win = site.window;
+
+  if (cls === 'cons_sub') {
+    const expectedId = win[0];
+    const heardId = alt[0];
+    const exp = describeUnitAr(expectedId, tokenName?.(expectedId) ?? null);
+    const hrd =
+      typeof heardId === 'number'
+        ? describeUnitAr(heardId, tokenName?.(heardId) ?? null)
+        : describeRawLabelTokenAr(detail?.label.split(':')[1] ?? '');
+    return {
+      titleAr: `إبدال حرف (${exp.bare} ← ${hrd.bare})`,
+      detailAr: `الموضع في الآية هو «${exp.full}»، بينما ظهر في التلاوة أقرب إلى «${hrd.full}».`,
+    };
+  }
+
+  if (cls === 'cons_del') {
+    return {
+      titleAr: `خفاء أو نقص حرف (${baseConsName.bare})`,
+      detailAr: `لم يظهر صوت «${baseConsName.full}» بوضوح كافٍ في هذا الموضع من الكلمة.`,
+    };
+  }
+
+  if (cls === 'vowel_sub') {
+    const expVowelId = win.length > 1 ? win[1] : win[0];
+    const hrdVowelId = alt.length > 1 ? alt[1] : alt[0];
+    const expV = describeUnitAr(expVowelId, tokenName?.(expVowelId) ?? null);
+    const hrdV =
+      typeof hrdVowelId === 'number'
+        ? describeUnitAr(hrdVowelId, tokenName?.(hrdVowelId) ?? null)
+        : describeRawLabelTokenAr(detail?.label.split(':')[1] ?? '');
+    return {
+      titleAr: `تبديل الحركة على ${baseConsName.full} (${expV.bare} ← ${hrdV.bare})`,
+      detailAr: `حرف «${baseConsName.bare}» مضبوط في الآية بـ«${expV.bare}»، وسُمعت الحركة في التلاوة أقرب إلى «${hrdV.bare}».`,
+    };
+  }
+
+  if (cls === 'vowel_del') {
+    const expVowelId = win.length > 1 ? win[1] : win[0];
+    const expV = describeUnitAr(expVowelId, tokenName?.(expVowelId) ?? null);
+    return {
+      titleAr: `نقص حركة (${expV.bare} على ${baseConsName.full})`,
+      detailAr: `لم تُسمع «${expV.bare}» بوضوح بعد «${baseConsName.full}» (بدا الحرف ساكناً في التلاوة).`,
+    };
+  }
+
+  if (cls === 'vowel_ins') {
+    const insId = alt.length > 1 ? alt[1] : undefined;
+    const hrdV =
+      typeof insId === 'number'
+        ? describeUnitAr(insId, tokenName?.(insId) ?? null)
+        : describeRawLabelTokenAr(detail?.label.split(':')[1] ?? '');
+    return {
+      titleAr: `تحريك حرف ساكن (${baseConsName.full})`,
+      detailAr: `حرف «${baseConsName.bare}» ساكن في هذا الموضع، بينما سُمعت بعده حركة أقرب إلى «${hrdV.bare}».`,
+    };
+  }
+
+  if (cls === 'short_to_long') {
+    const expVowelId = win.length > 1 ? win[1] : win[0];
+    const hrdVowelId = alt.length > 1 ? alt[1] : alt[0];
+    const expV = describeUnitAr(expVowelId, tokenName?.(expVowelId) ?? null);
+    const hrdV =
+      typeof hrdVowelId === 'number'
+        ? describeUnitAr(hrdVowelId, tokenName?.(hrdVowelId) ?? null)
+        : { bare: 'مدّ زائد', full: 'مدّ زائد' };
+    return {
+      titleAr: `توليد مدّ من حركة قصيرة (${expV.bare} ← ${hrdV.bare})`,
+      detailAr: `بعد «${baseConsName.full}» حركة قصيرة (${expV.bare})، وقد أُطيل زمنها لتقترب من «${hrdV.bare}».`,
+    };
+  }
+
+  if (cls === 'long_to_short') {
+    const expVowelId = win.length > 1 ? win[1] : win[0];
+    const hrdVowelId = alt.length > 1 ? alt[1] : alt[0];
+    const expV = describeUnitAr(expVowelId, tokenName?.(expVowelId) ?? null);
+    const hrdV =
+      typeof hrdVowelId === 'number'
+        ? describeUnitAr(hrdVowelId, tokenName?.(hrdVowelId) ?? null)
+        : { bare: 'حركة قصيرة', full: 'حركة قصيرة' };
+    return {
+      titleAr: `قصر حرف المدّ (${expV.bare} ← ${hrdV.bare})`,
+      detailAr: `في الآية «${expV.bare}» بعد «${baseConsName.full}»، وسُمع زمنه أقصر من حركتين أقرب إلى «${hrdV.bare}».`,
+    };
+  }
+
+  return {
+    titleAr: SITE_CLASS_LABELS_AR[cls],
+    detailAr: `رصد المحرك اختلافاً في نطق ${baseConsName.full} عن الضبط المعتمد في الآية.`,
+  };
+}
+
 export function mapSitePresetToMaddPreset(preset: SitePreset): MaddPreset {
   return preset === 'strict' ? 'strict' : 'balanced';
 }
@@ -76,6 +181,10 @@ export function summarizeAyahFeedback(params: {
     gemination: string;
     word?: string;
   };
+  /** Optional model.tokens.name resolver for richer localized phoneme names. */
+  tokenName?: (id: number) => string | null;
+  /** Optional per-reference-word unit count (avoids flagging brief 1-2 phoneme particles omitted on 0 Viterbi frames). */
+  refWordUnitCounts?: number[];
   /** When false (user stopped mid-ayah), trailing unrecited words are left unflagged. */
   isCompleteAyah?: boolean;
 }): AyahFeedbackSummary {
@@ -86,6 +195,8 @@ export function summarizeAyahFeedback(params: {
     result,
     preset,
     calibrationStatus,
+    tokenName,
+    refWordUnitCounts,
     isCompleteAyah = true,
   } = params;
   const maddPreset = mapSitePresetToMaddPreset(preset);
@@ -94,9 +205,11 @@ export function summarizeAyahFeedback(params: {
   const notesByDisplayWord = new Map<number, WordFeedbackNote[]>();
   const severityByDisplayWord = new Map<number, WordVisualStatus>();
   const framesByRefWord = new Map<number, number>();
+  const unitCountByRefWord = new Map<number, number>();
 
   for (let i = 0; i < result.path_word.length; i++) {
     const rw = result.path_word[i];
+    unitCountByRefWord.set(rw, (unitCountByRefWord.get(rw) ?? 0) + 1);
     const span = result.spans[i];
     const len = span && span[1] >= 0 && span[2] > span[1] ? span[2] - span[1] : 0;
     framesByRefWord.set(rw, (framesByRefWord.get(rw) ?? 0) + len);
@@ -132,12 +245,11 @@ export function summarizeAyahFeedback(params: {
     const isSevere = SEVERE_SITE_CLASSES.has(cls);
     const detail = s.classes[cls];
     const status = calibrationStatus.sites[cls];
+    const diag = formatSiteDiagnosisAr(s, cls, detail, tokenName);
     pushNote(s.word, isSevere ? 'missed' : 'warning', {
       kind: isSevere ? 'letter' : 'harakat',
-      titleAr: SITE_CLASS_LABELS_AR[cls],
-      detailAr: detail
-        ? `تقرأ النتيجة المعايرة موضعاً يحتاج مراجعة (${SITE_CLASS_LABELS_AR[cls]} · قراءة النموذج: ${detail.label}).`
-        : `تقرأ النتيجة المعايرة احتمال وجود ${SITE_CLASS_LABELS_AR[cls]}.`,
+      titleAr: diag.titleAr,
+      detailAr: diag.detailAr,
       unverified: status !== 'validated',
     });
   }
@@ -150,10 +262,24 @@ export function summarizeAyahFeedback(params: {
     const refWord = result.path_word[m.i] ?? 0;
     const measuredCount = m.count[maddPreset];
     const allowedText = m.scoring.map(toArabicIndic).join(' أو ');
+    const minAllowed = m.scoring.length > 0 ? Math.min(...m.scoring) : 2;
+    const maxAllowed = m.scoring.length > 0 ? Math.max(...m.scoring) : 2;
+    const directionTitle =
+      measuredCount !== null && measuredCount < minAllowed
+        ? `تقصير ${MADD_CLASS_LABELS_AR[m.class]}`
+        : measuredCount !== null && measuredCount > maxAllowed
+          ? `إطالة زائدة في ${MADD_CLASS_LABELS_AR[m.class]}`
+          : `مقدار ${MADD_CLASS_LABELS_AR[m.class]}`;
+    const vowelId = result.path[m.i];
+    const vowelDesc =
+      typeof vowelId === 'number'
+        ? describeUnitAr(vowelId, tokenName?.(vowelId) ?? null).bare
+        : 'حرف المدّ';
+
     pushNote(refWord, 'warning', {
       kind: 'tajweed',
-      titleAr: `مقدار ${MADD_CLASS_LABELS_AR[m.class]}`,
-      detailAr: `قُدِّر مقدار المد بنحو ${measuredCount !== null ? toArabicIndic(measuredCount) : '—'} حركات (النسبة ${m.ratio !== null ? m.ratio.toFixed(2) : '—'}) بينما المعتاد هنا ${allowedText} حركات.`,
+      titleAr: directionTitle,
+      detailAr: `قُدِّر زمن «${vowelDesc}» بنحو ${measuredCount !== null ? toArabicIndic(measuredCount) : '—'} حركات، والمعتمد في هذا الموضع ${allowedText} حركات.`,
       ruleCategory: 'madd',
       unverified: calibrationStatus.madd !== 'validated',
     });
@@ -165,10 +291,15 @@ export function summarizeAyahFeedback(params: {
     totalMistakes++;
     ruleIds.add('qalqalah');
     const refWord = result.path_word[q.i] ?? 0;
+    const letterId = result.path[q.i];
+    const letterDesc =
+      typeof letterId === 'number'
+        ? describeUnitAr(letterId, tokenName?.(letterId) ?? null)
+        : { bare: 'حرف القلقلة', full: 'حرف القلقلة' };
     pushNote(refWord, 'warning', {
       kind: 'tajweed',
-      titleAr: 'وضوح القلقلة',
-      detailAr: 'لم يظهر نبض القلقلة بوضوح كافٍ عند سكون الحرف في القراءة الآلية لهذه المحاولة.',
+      titleAr: `وضوح القلقلة (${letterDesc.bare})`,
+      detailAr: `«${letterDesc.full}» ساكن هنا وموضعه القلقلة، ولم يظهر اهتزاز صوت القلقلة بوضوح كافٍ عند النطق.`,
       ruleCategory: 'qalqalah',
       unverified: calibrationStatus.qalqalah !== 'validated',
     });
@@ -180,10 +311,15 @@ export function summarizeAyahFeedback(params: {
     totalMistakes++;
     ruleIds.add('gemination');
     const refWord = result.path_word[g.i] ?? 0;
+    const letterId = result.path[g.i];
+    const letterDesc =
+      typeof letterId === 'number'
+        ? describeUnitAr(letterId, tokenName?.(letterId) ?? null)
+        : { bare: 'الحرف المشدّد', full: 'الحرف المشدّد' };
     pushNote(refWord, 'warning', {
       kind: 'tajweed',
-      titleAr: 'تمكين الشدّة (التشديد)',
-      detailAr: 'تشير القراءة المعايرة إلى ضعف زمن التشديد للحرف المشدد في هذه الكلمة.',
+      titleAr: `تخفيف الشدّة (${letterDesc.bare})`,
+      detailAr: `«${letterDesc.full}» مشدّد في هذا الموضع، وظهر زمن التشديد أقصر من المعتاد (يلزم تمكين النطق بحرفين).`,
       ruleCategory: 'shadda',
       unverified: calibrationStatus.gemination !== 'validated',
     });
@@ -197,14 +333,18 @@ export function summarizeAyahFeedback(params: {
       if (!notesByDisplayWord.has(dispIdx)) {
         totalMistakes++;
         ruleIds.add(w.class);
+        const rawPart = w.label.includes(':') ? w.label.split(':')[1] : '';
+        const heardInfo = rawPart ? describeRawLabelTokenAr(rawPart) : null;
         pushNote(
           w.word,
           SEVERE_SITE_CLASSES.has(w.class) ? 'missed' : 'warning',
           {
             kind: SEVERE_SITE_CLASSES.has(w.class) ? 'letter' : 'harakat',
             titleAr: SITE_CLASS_LABELS_AR[w.class],
-            detailAr: `سجّل تقييم الكلمة المعاير ملاحظة (${SITE_CLASS_LABELS_AR[w.class]} · ${w.label}).`,
-            unverified: false,
+            detailAr: heardInfo
+              ? `رصد تقييم الكلمة المعاير احتمال ${SITE_CLASS_LABELS_AR[w.class]} (سُمع أقرب إلى «${heardInfo.full}»).`
+              : `رصد تقييم الكلمة المعاير احتمال وجود ${SITE_CLASS_LABELS_AR[w.class]} في هذه الكلمة.`,
+            unverified: calibrationStatus.word !== 'validated',
           },
         );
       }
@@ -212,9 +352,9 @@ export function summarizeAyahFeedback(params: {
   }
 
   // 6. Check words with zero aligned frames on Viterbi timing.
-  // Skip completely on silent takes (zero aligned words), and only flag trailing
-  // zero-frame words when the reciter actually finished the ayah (avoids false reds
-  // when stopping mid-ayah or pausing to breathe).
+  // Skip completely on silent takes (zero aligned words), skip trailing unrecited words
+  // when `!isCompleteAyah`, and guard ultra-short 1-2 phoneme particles in connected speech
+  // against false red marks caused by Viterbi frame collapsing.
   let lastAlignedRefWord = -1;
   let alignedWordCount = 0;
   for (let rw = 0; rw < refWordCount; rw++) {
@@ -226,6 +366,9 @@ export function summarizeAyahFeedback(params: {
 
   const trailingUnrecited = new Set<number>();
   if (alignedWordCount > 0) {
+    const enoughSpeechForMidWordOmission =
+      isCompleteAyah || alignedWordCount >= Math.max(2, Math.ceil(refWordCount * 0.4));
+
     for (let rw = 0; rw < refWordCount; rw++) {
       const frames = framesByRefWord.get(rw) ?? 0;
       const dispIdx = mapRefWordToDisplayWordIndex(rw, refWordCount, displayWordCount);
@@ -234,11 +377,15 @@ export function summarizeAyahFeedback(params: {
           trailingUnrecited.add(dispIdx);
           continue;
         }
+        const wordLen = refWordUnitCounts?.[rw] ?? unitCountByRefWord.get(rw) ?? 3;
+        if (!enoughSpeechForMidWordOmission || wordLen < 3) {
+          continue;
+        }
         totalMistakes++;
         pushNote(rw, 'missed', {
           kind: 'omitted',
           titleAr: 'لم يُسمع نطق الكلمة بوضوح',
-          detailAr: 'لم ترتبط إطارات صوتية واضحة بهذه الكلمة في التسجيل؛ يمكنك تخطيها أو إعادة قراءة الآية.',
+          detailAr: 'لم ترتبط إطارات صوتية واضحة بهذه الكلمة أثناء التلاوة؛ يُرجى مراجعة نطقها أو تجاوز الملاحظة إذا قرأتها.',
           unverified: false,
         });
       }
