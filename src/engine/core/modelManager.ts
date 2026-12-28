@@ -74,8 +74,20 @@ export function formatSdkErrorAr(err: unknown): EngineFormattedError {
 
 export function resolveEnvQuranLabKey(): string | undefined {
   try {
-    const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
-    return meta?.env?.VITE_QURANLAB_KEY?.trim() || undefined;
+    // Keep literal `import.meta.env.VITE_QURANLAB_KEY` (never alias `import.meta`
+    // or use `.env?.` optional chaining) so Vite statically injects it on build.
+    if (typeof import.meta !== 'undefined' && import.meta.env) {
+      const viteKey = import.meta.env.VITE_QURANLAB_KEY;
+      if (typeof viteKey === 'string' && viteKey.trim()) {
+        return viteKey.trim();
+      }
+    }
+    const g = globalThis as { process?: { env?: Record<string, string | undefined> } };
+    const nodeKey = g.process?.env?.VITE_QURANLAB_KEY;
+    if (typeof nodeKey === 'string' && nodeKey.trim()) {
+      return nodeKey.trim();
+    }
+    return undefined;
   } catch {
     return undefined;
   }

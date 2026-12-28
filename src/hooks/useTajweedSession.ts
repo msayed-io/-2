@@ -89,6 +89,7 @@ export function useTajweedSession() {
   const engineRef = useRef<QuranTrackingEngine | null>(null);
   if (!engineRef.current) {
     engineRef.current = new QuranTrackingEngine({
+      key: import.meta.env.VITE_QURANLAB_KEY,
       appVersion: '1.0.0',
       appBuild: '1',
       preset: readStoredPreset(),
