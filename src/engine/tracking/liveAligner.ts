@@ -1,16 +1,23 @@
 /**
- * Pure TypeScript real-time phonetic alignment and auto-reanchor engine.
+ * tracking/liveAligner.ts — Real-time phonetic alignment, temporal pace estimation,
+ * and auto-reanchor engine.
  *
  * Aligns streaming TajweedFormer chunks (`chunk.decoded.tokens` split into
  * `settled` and pending tokens) against `model.reference.words(surah, ayah)`
  * across an active Mushaf ayah window.
  *
- * Note: Used strictly for live Mushaf tracking & capsule positioning.
+ * Note: Used strictly for live Mushaf tracking & adaptive capsule lip-sync.
  * Calibrated Tajweed judgements run only after the take ends via `evaluateTake`.
  */
 
-import type { TajweedReferenceWord, TajweedToken } from '@quran-lab/tajweedformer';
-import { MIN_LIVE_TOKEN_CONFIDENCE } from './sessionConfig';
+import { MIN_LIVE_TOKEN_CONFIDENCE } from '../core/sessionConfig';
+import type {
+  LiveWordMatchStatus,
+  TajweedReferenceWord,
+  TajweedToken,
+} from '../core/types';
+
+export type { LiveWordMatchStatus };
 
 export interface UthmaniDisplayToken {
   kind: 'word' | 'ornament';
@@ -64,7 +71,6 @@ export interface AlignableWordInput {
 export interface AlignableAyahInput {
   ayah: number;
   words: AlignableWordInput[];
-  /** Cross-ayah wasl forms for the first word (from previous ayah) and last word (into next ayah). */
   crossAyah?: {
     previous?: Array<{ units: number[] }>;
     next?: Array<{ units: number[] }>;
@@ -94,8 +100,6 @@ export interface CleanPhonemeToken {
   confidence: number | null;
 }
 
-export type LiveWordMatchStatus = 'matched' | 'warning' | 'missed';
-
 export interface LiveWordCommit {
   wordKey: string;
   ayah: number;
@@ -107,7 +111,7 @@ export interface LiveWordCommit {
 export interface LiveAlignState {
   /** Committed word index derived from settled tokens. */
   committedGlobalIdx: number;
-  /** Currently displayed word index (may preview +1 word cleanly from stable pending tail). */
+  /** Currently displayed word index (may preview +1/+2 words cleanly from stable pending tail). */
   activeGlobalIdx: number;
   /** Current active ayah & wordIndex. */
   activeAyah: number;
@@ -116,6 +120,13 @@ export interface LiveAlignState {
   activeWordKey: string | null;
   /** Smooth intra-word progress [0.08..1]. */
   subwordProgress: number;
+  /** Measured ms of active word onset & last token end inside take. */
+  activeWordStartMs: number;
+  activeWordLastMs: number;
+  /** Real-time speaking pace (phonemes/sec) over trailing window, null until established. */
+  phonemesPerSec: number | null;
+  /** Adaptive CSS capsule transition duration in ms (65..185ms) matched to voice speed. */
+  estimatedTransitionMs: number;
   /** Number of clean (non-blank, non-bar) settled tokens consumed so far. */
   consumedSettledCount: number;
   /** Word keys skipped during forward lookahead jumps. */
@@ -138,10 +149,9 @@ const CONS_MIN = 2;
 const CONS_MAX = 29;
 const VOWEL_SHORT_MIN = 31;
 const VOWEL_SHORT_MAX = 33;
-/** Minimum isolated token duration (ms) to distinguish speech from short breath clicks. */
 const MIN_BREATH_DURATION_MS = 25;
-/** Confidence above which even a very brief consonant burst is retained. */
 const HIGH_CONFIDENCE_SHORT_TOKEN = 0.80;
+const DEFAULT_TRANSITION_MS = 115;
 
 function isConsonantId(id: number): boolean {
   return id >= CONS_MIN && id <= CONS_MAX;
@@ -188,8 +198,7 @@ function dedupeForms(
     }
   }
 
-  // Phonetic wasl tolerance: idgham mutamathilayn across word boundary when two identical
-  // consonants meet (avoid treating the merged consonant as a missing letter).
+  // Phonetic wasl tolerance: idgham mutamathilayn across word boundary.
   if (prevWordLastUnit !== null && prevWordLastUnit !== undefined && isConsonantId(prevWordLastUnit)) {
     for (const f of baseForms) {
       if (f.length >= 2 && f[0] === prevWordLastUnit) {
@@ -253,10 +262,6 @@ export type TokenLike = Pick<TajweedToken, 'id' | 'firstMs' | 'peakMs' | 'lastMs
   confidence?: number | null;
 };
 
-/**
- * Strips CTC blanks, word bars, low-confidence noise (`confidence < 0.65`),
- * and ultra-short breath blips (`< 25 ms` without strong confidence).
- */
 export function extractCleanPhonemes(
   tokens: ReadonlyArray<TokenLike>,
 ): CleanPhonemeToken[] {
@@ -280,11 +285,6 @@ export function extractCleanPhonemes(
   return out;
 }
 
-/**
- * Semi-global Levenshtein: finds the prefix length `consumeLen` (1..stream.length)
- * of `stream` that aligns best to the entire `form` with minimum weighted edit distance.
- * Substitutions cost 1.0, insertions/deletions cost 1.15.
- */
 function bestPrefixMatchAgainstForm(
   stream: number[],
   form: number[],
@@ -331,10 +331,6 @@ function bestPrefixMatchAgainstForm(
   };
 }
 
-/**
- * Partial prefix match when the reciter is still INSIDE a word (`stream` may be shorter than `form`).
- * Returns normalized distance against the best matching prefix of `form` plus coverage ratio.
- */
 function partialWordPrefixMatch(
   stream: number[],
   form: number[],
@@ -433,6 +429,10 @@ export function createInitialAlignState(
     activeWordIndex: word ? word.wordIndex : 0,
     activeWordKey: word ? word.wordKey : null,
     subwordProgress: 0.12,
+    activeWordStartMs: 0,
+    activeWordLastMs: 0,
+    phonemesPerSec: null,
+    estimatedTransitionMs: DEFAULT_TRANSITION_MS,
     consumedSettledCount: 0,
     skippedWordKeys: [],
     committedWords: {},
@@ -460,17 +460,26 @@ function recordAyahTime(
   }
 }
 
-/**
- * Align a single streaming chunk (`tokens` and `settled` count) onto the timeline.
- *
- * Optimistic UI tracking: moves the active capsule immediately on reliable pending
- * tokens so tracking follows the lips with minimal lag.
- *
- * Zero False Positives discipline: during streaming, NEVER emits live `warning` or
- * `missed` judgement flags. Only records settled words as `matched` once the stream
- * has moved past them (post-word settlement). Authoritative mistake detection runs
- * strictly post-take via `evaluateTake` and `model.calibration`.
- */
+function computeAcousticPace(
+  allClean: CleanPhonemeToken[],
+  prevTransitionMs: number,
+): { phonemesPerSec: number | null; estimatedTransitionMs: number } {
+  if (allClean.length < 3) {
+    return { phonemesPerSec: null, estimatedTransitionMs: prevTransitionMs };
+  }
+  const window = allClean.slice(Math.max(0, allClean.length - 12));
+  const firstMs = window[0].firstMs;
+  const lastMs = window[window.length - 1].lastMs;
+  const spanSec = Math.max(0.18, (lastMs - firstMs) / 1000);
+  const pps = Math.round((window.length / spanSec) * 10) / 10;
+  // Map speaking pace to capsule transition duration:
+  // Hadr (~14 pps) -> ~72ms | Tadwir (~9 pps) -> ~110ms | Tahqiq (~5 pps) -> ~168ms
+  const rawTarget = Math.round(920 / Math.max(4, Math.min(18, pps)));
+  const clampedTarget = Math.max(65, Math.min(185, rawTarget));
+  const smoothed = Math.round(prevTransitionMs * 0.4 + clampedTarget * 0.6);
+  return { phonemesPerSec: pps, estimatedTransitionMs: smoothed };
+}
+
 export function alignStreamingTake(
   timeline: PhonemeTimeline,
   prevState: LiveAlignState,
@@ -500,20 +509,18 @@ export function alignStreamingTake(
   }
   let reanchored = false;
 
-  // Flush any previously settled word waiting for post-word settlement once a new token arrives or take ends
   if (pendingCommit && (isFinal || settledClean.length > consumed || pendingClean.length > 0)) {
     committedWords[pendingCommit.wordKey] = pendingCommit;
     pendingCommit = null;
   }
 
-  // Step 1: Forward greedy/windowed alignment across unread settled phonemes
+  // Step 1: Forward windowed alignment across unread settled phonemes
   let safetyCounter = 0;
   while (consumed < settledClean.length && committedIdx < timeline.words.length && safetyCounter < 48) {
     safetyCounter++;
     const unread = settledClean.slice(consumed);
     const unreadIds = unread.map((t) => t.id);
 
-    // Search window: current word + up to 2 skipped words (+3 total window)
     let bestSkip = -1;
     let bestScore = Infinity;
     let bestNormCost = Infinity;
@@ -526,7 +533,6 @@ export function alignStreamingTake(
       if (unreadIds.length < minNeeded) continue;
 
       const match = bestWordFullMatch(unreadIds, candWord);
-      // Penalty for skipping words prevents accidental forward jumps on hesitation or noise
       const skipPenalty = skip * 0.30;
       const totalScore = match.normalizedCost + skipPenalty;
       const maxAllowedNorm = skip === 0 ? 0.45 : 0.28;
@@ -540,7 +546,6 @@ export function alignStreamingTake(
     }
 
     if (bestSkip >= 0 && bestConsumeLen > 0) {
-      // Record skipped keys for cursor recovery only — never paint live error flags during a take
       for (let s = 0; s < bestSkip; s++) {
         const skippedWord = timeline.words[committedIdx + s];
         if (!skipped.includes(skippedWord.wordKey)) {
@@ -560,8 +565,6 @@ export function alignStreamingTake(
         status: 'matched',
       };
 
-      // Post-word settlement: commit the previous word as tracked (`matched`) only after
-      // the reciter has moved on to the next phoneme/word (or the take has ended).
       if (hasFollowingTokens) {
         committedWords[matchedWord.wordKey] = commitEntry;
         pendingCommit = null;
@@ -615,7 +618,6 @@ export function alignStreamingTake(
           continue;
         }
 
-        // Slight preference for starting at an ayah boundary (`wordIndex === 0`)
         const boundaryBonus = w1.wordIndex === 0 ? -0.05 : 0;
         const candidateScore = combinedScore + boundaryBonus;
 
@@ -668,7 +670,6 @@ export function alignStreamingTake(
       }
     }
 
-    // If still unaligned and too many stale tokens piled up (> 12), drop oldest 2 settled tokens to keep moving
     if (unreadIds.length > 12) {
       consumed += 2;
     } else {
@@ -676,18 +677,19 @@ export function alignStreamingTake(
     }
   }
 
-  // Step 4: Optimistic UI capsule tracking (moves immediately on reliable pending phonemes)
+  // Step 4: Optimistic UI capsule tracking
   const tailTokens = [...settledClean.slice(consumed), ...pendingClean];
   const tailIds = tailTokens.map((t) => t.id);
 
   let activeIdx = committedIdx;
   let progress = 0.14;
+  let activeWordStartMs = prevState.activeWordStartMs;
+  let activeWordLastMs = prevState.activeWordLastMs;
 
   if (tailIds.length > 0 && committedIdx < timeline.words.length) {
     let curIdx = committedIdx;
     let remIds = tailIds;
 
-    // Allow optimistic preview up to +2 words when the reciter is clearly crossing word boundaries
     for (let hop = 0; hop < 2 && curIdx + 1 < timeline.words.length; hop++) {
       const curWord = timeline.words[curIdx];
       const fullCheck = bestWordFullMatch(remIds, curWord);
@@ -718,13 +720,17 @@ export function alignStreamingTake(
       }
     }
 
-    // Record latest active timestamp into ayah span
     const activeW = timeline.words[activeIdx];
     const lastTok = tailTokens[tailTokens.length - 1];
+    activeWordStartMs = tailTokens[0].firstMs;
+    activeWordLastMs = lastTok.lastMs;
     recordAyahTime(spans, visited, activeW.ayah, tailTokens[0].firstMs, lastTok.lastMs);
   }
 
+  const allClean = [...settledClean, ...pendingClean];
+  const pace = computeAcousticPace(allClean, prevState.estimatedTransitionMs);
   const finalWord = timeline.words[activeIdx];
+
   return {
     committedGlobalIdx: committedIdx,
     activeGlobalIdx: activeIdx,
@@ -732,6 +738,10 @@ export function alignStreamingTake(
     activeWordIndex: finalWord.wordIndex,
     activeWordKey: finalWord.wordKey,
     subwordProgress: progress,
+    activeWordStartMs,
+    activeWordLastMs,
+    phonemesPerSec: pace.phonemesPerSec,
+    estimatedTransitionMs: pace.estimatedTransitionMs,
     consumedSettledCount: consumed,
     skippedWordKeys: skipped,
     committedWords,

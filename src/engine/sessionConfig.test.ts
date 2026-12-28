@@ -8,8 +8,8 @@ import {
   selectFastestContext,
   selectOptimalContext,
   summarizeCalibrationStatuses,
-} from './sessionConfig';
-import type { CalibrationData } from './types';
+  type CalibrationData,
+} from './index';
 
 test('selectFastestContext picks lowest chunkMs calibrated context (c16_l64 at 160ms)', () => {
   const res = selectFastestContext({
@@ -96,7 +96,7 @@ test('readCalibrationContext & helpers read strictly from calibration JSON', () 
           vowel_sub: { status: 'validated', thresholds: { strict: 4 } },
           cons_sub: { status: 'unverified', thresholds: { strict: 5 } },
         },
-        madd: { status: 'validated', min_short_vowels: 4, cuts: {} },
+        madd: { status: 'validated', min_short_vowels: 4, cuts: { free: { '2|4': 2.5, '4|6': 4.5 } } },
         qalqalah: { status: 'experimental', tau: 0.4 },
         gemination: { status: 'off', tau: 0.5 },
       },

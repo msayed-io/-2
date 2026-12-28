@@ -1,42 +1,40 @@
 /**
- * index.ts — Public surface of the Quran Tracking Engine.
+ * src/engine/index.ts — Unified Portable Public API for Murattal Speech & Tajweed Engine.
  *
- * Usage (web / Capacitor):
- *   import { QuranTrackingEngine } from './engine';
- *   const engine = new QuranTrackingEngine({ key: 'qlk_v1_…', onWordChange, … });
- *   const teardown = engine.init();            // page load: background prewarm
- *   micButton.onclick = () => engine.isRecording
- *     ? engine.stopRecitation()                // finish + calibrated check
- *     : engine.startRecitation(surah, ayah);   // instant when warm
+ * Self-contained umbrella directory:
+ *  - `core/`          — Types, config, SDK/mic lifecycle (with software mute), reference cache
+ *  - `tracking/`      — Streaming phoneme alignment, velocity estimation, auto-reanchor
+ *  - `evaluation/`    — Calibrated CTC engine (`evaluateTake`), acoustic precision telemetry, feedback mapper
+ *  - `memory/`        — Bit-packed `HighlightStore`, cross-take `MasteryTracker`, Hifdh helpers
+ *  - `localization/`  — Arabic labels & verified classical rulings catalog
+ *  - `QuranTrackingEngine` — Framework-agnostic orchestrator class
  */
 
-export * from './types';
-export * from './config';
-export { TajweedModelManager, augmentSessionError, errorMessage } from './modelManager';
-export type { ModelManagerOptions, EngineError } from './modelManager';
-export { AlignmentEngine, splitWords } from './alignmentEngine';
-export type { AlignmentState, ReferenceProvider } from './alignmentEngine';
-export { ReanchorEngine, isRegression } from './reanchorEngine';
-export type { ReanchorEvents, ReanchorReason } from './reanchorEngine';
-export {
-  TajweedEvaluator,
-  CalibrationReader,
-  statusAllows,
-  maddClassFromRuleIds,
-  maddCountFromRatio,
-  medianMean,
-} from './tajweedEvaluator';
-export type {
-  EvaluatorDeps,
-  SiteFlag,
-  SiteClass,
-  WordVerdict,
-  MaddItem,
-  TakeEvaluation,
-} from './tajweedEvaluator';
-export { HighlightStore, catchUpAyahs } from './highlightStore';
+export * from './core/types';
+export * from './core/config';
+export * from './core/sessionConfig';
+export * from './core/modelManager';
+export * from './core/referenceManager';
+
+export * from './tracking/liveAligner';
+export * from './tracking/alignmentEngine';
+export * from './tracking/reanchorEngine';
+
+export * from './evaluation/feedbackEngine';
+export * from './evaluation/phoneticInspector';
+export * from './evaluation/wordFeedback';
+export * from './evaluation/tajweedEvaluator';
+
+export * from './memory/highlightStore';
+export * from './memory/masteryTracker';
+export * from './memory/hifdh';
+
+export * from './localization/labelsAr';
+export * from './localization/rulings';
+
 export {
   QuranTrackingEngine,
-  QuranTrackingEngine as default,
+  type QuranTrackingEngineOptions,
+  type TrackingEnginePreferences,
+  type TrackingEngineSnapshot,
 } from './QuranTrackingEngine';
-export type { QuranTrackingEngineOptions } from './QuranTrackingEngine';

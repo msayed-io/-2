@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { summarizeAyahFeedback } from './wordFeedback';
-import type { EngineResult } from './types';
+import { summarizeAyahFeedback, type EngineResult } from './index';
 
 function makeBaseResult(): EngineResult {
   return {
@@ -191,7 +190,7 @@ test('summarizeAyahFeedback explains vowel_sub, cons_sub, madd, and qalqalah in 
   res.madd.items = [
     {
       i: 8,
-      class: 'muttasil45',
+      class: 'muttasil',
       scoring: [4, 5],
       aared_at_stop: false,
       ratio: 1.1,
@@ -202,7 +201,7 @@ test('summarizeAyahFeedback explains vowel_sub, cons_sub, madd, and qalqalah in 
   res.qalqalah = [
     {
       i: 11, // ref letter 12 -> ز or let's pick 22=ق on path
-      p_qalqalah: 0.1,
+      p_burst: 0.1,
       flagged: { strict: true, balanced: false },
     },
   ];
@@ -345,7 +344,10 @@ test('summarizeAyahFeedback guards against false omitted flag when CTC sites che
       window: [12, 31],
       word: 2,
       classes: {},
-      flagged: { strict: null, balanced: null },
+      flagged: {
+        strict: { classes: [], site_class: null },
+        balanced: { classes: [], site_class: null },
+      },
     },
   ];
   res.gemination = [];
@@ -435,7 +437,7 @@ test('summarizeAyahFeedback deduplicates long_to_short against madd and suppress
   res.sites[0].flagged.strict = { classes: ['cons_sub'], site_class: 'cons_sub' };
   res.madd.items = [];
   res.gemination = [{ i: 6, p_held: 0.12, flagged: { strict: true, balanced: true } }];
-  res.qalqalah = [{ i: 5, p_qalqalah: 0.1, flagged: { strict: true, balanced: true } }];
+  res.qalqalah = [{ i: 5, p_burst: 0.1, flagged: { strict: true, balanced: true } }];
   res.path[5] = 22;
 
   const severeWord = summarizeAyahFeedback({

@@ -1,59 +1,40 @@
 /**
- * Maps calibrated Quran Lab EngineResult (from `evaluateTake`) into per-word
- * educational statuses for the Mushaf UI and official `RecitedOutcome` summaries.
+ * evaluation/wordFeedback.ts — Maps calibrated EngineResult (`evaluateTake`) into
+ * per-word educational statuses, acoustic insights, and official `RecitedOutcome`.
  *
  * Strictly reflects calibrated `sites`, `madd`, `qalqalah`, `gemination`, and
  * `viterbiSpans` outputs — never raw text diffs or uncalibrated thresholds.
  */
 
-import type { RecitedOutcome, TajweedHeads } from '@quran-lab/tajweedformer';
-import { mapRefWordToDisplayWordIndex } from './liveAligner';
 import {
   describeRawLabelTokenAr,
   describeUnitAr,
   MADD_CLASS_LABELS_AR,
   SITE_CLASS_LABELS_AR,
   toArabicIndic,
-} from './labelsAr';
+} from '../localization/labelsAr';
+import { mapRefWordToDisplayWordIndex } from '../tracking/liveAligner';
+import { buildWordAcousticInsights } from './phoneticInspector';
 import type {
   AlternativeResult,
+  AyahFeedbackSummary,
+  CalibrationContext,
   EngineHeads,
   EngineResult,
   HeadTensor,
   MaddPreset,
+  RecitedOutcome,
   SiteClass,
   SitePreset,
   SiteResult,
+  TajweedHeads,
+  WordFeedbackItem,
+  WordFeedbackNote,
   WordPreset,
-} from './types';
+  WordVisualStatus,
+} from '../core/types';
 
-export type WordVisualStatus = 'matched' | 'warning' | 'missed';
-
-export interface WordFeedbackNote {
-  kind: 'tajweed' | 'harakat' | 'letter' | 'omitted';
-  titleAr: string;
-  detailAr: string;
-  ruleCategory?: 'madd' | 'qalqalah' | 'shadda';
-  ruleId?: string;
-  unverified: boolean;
-}
-
-export interface WordFeedbackItem {
-  wordKey: string;
-  ayah: number;
-  displayWordIndex: number;
-  status: WordVisualStatus;
-  notes: WordFeedbackNote[];
-}
-
-export interface AyahFeedbackSummary {
-  ayah: number;
-  words: Record<string, WordFeedbackItem>;
-  matchedCount: number;
-  warningCount: number;
-  missedCount: number;
-  outcome: RecitedOutcome;
-}
+export type { WordVisualStatus, WordFeedbackNote, WordFeedbackItem, AyahFeedbackSummary };
 
 const SEVERE_SITE_CLASSES = new Set<SiteClass>(['cons_sub', 'cons_del']);
 
@@ -181,17 +162,12 @@ export function summarizeAyahFeedback(params: {
     gemination: string;
     word?: string;
   };
-  /** Optional model.tokens.name resolver for richer localized phoneme names. */
+  calibrationContext?: CalibrationContext | null;
   tokenName?: (id: number) => string | null;
-  /** Optional per-reference-word unit count (avoids flagging brief 1-2 phoneme particles omitted on 0 Viterbi frames). */
   refWordUnitCounts?: number[];
-  /** When false (user stopped mid-ayah), trailing unrecited words are left unflagged. */
   isCompleteAyah?: boolean;
-  /** Optional 0-based ref word index where recitation intentionally started (earlier words stay unflagged). */
   startWordIndex?: number;
-  /** True when the learner joined this ayah directly to the next without stopping (wasl); final word is never flagged. */
   skipFinalWordWasl?: boolean;
-  /** True when cons_del or cons_sub CTC checks were active in evaluateTake. */
   consOmissionChecked?: boolean;
 }): AyahFeedbackSummary {
   const {
@@ -201,6 +177,7 @@ export function summarizeAyahFeedback(params: {
     result,
     preset,
     calibrationStatus,
+    calibrationContext,
     tokenName,
     refWordUnitCounts,
     isCompleteAyah = true,
@@ -236,7 +213,6 @@ export function summarizeAyahFeedback(params: {
     }
   }
 
-  // Silent or completely unaligned take: never fabricate mistakes
   if (alignedWordCount === 0) {
     return {
       ayah,
@@ -247,6 +223,15 @@ export function summarizeAyahFeedback(params: {
       outcome: { correct: true },
     };
   }
+
+  const insightsByDisplayWord = buildWordAcousticInsights({
+    result,
+    refWordCount,
+    displayWordCount,
+    maddPreset,
+    sitePreset: preset,
+    calibrationContext,
+  });
 
   const minRefWord = Math.max(0, startWordIndex);
   const maxRefWord = isCompleteAyah ? refWordCount - 1 : lastAlignedRefWord;
@@ -286,7 +271,6 @@ export function summarizeAyahFeedback(params: {
   const ruleIds = new Set<string>();
   let totalMistakes = 0;
 
-  // 1. Sites (consonants, vowels/harakat, length swaps)
   for (const s of result.sites) {
     if (!isInRecitedRange(s.word)) continue;
     const cls = s.flagged[preset]?.site_class;
@@ -313,7 +297,6 @@ export function summarizeAyahFeedback(params: {
     }
   }
 
-  // 2. Madd (lengthening)
   for (const m of result.madd.items) {
     if (!m.flagged[maddPreset]) continue;
     if (longToShortVowelUnits.has(m.i)) continue;
@@ -350,7 +333,6 @@ export function summarizeAyahFeedback(params: {
     }
   }
 
-  // 3. Qalqalah
   for (const q of result.qalqalah) {
     if (!q.flagged[maddPreset]) continue;
     const refWord = result.path_word[q.i] ?? 0;
@@ -374,7 +356,6 @@ export function summarizeAyahFeedback(params: {
     }
   }
 
-  // 4. Gemination (Shadda)
   for (const g of result.gemination) {
     if (!g.flagged[maddPreset]) continue;
     const refWord = result.path_word[g.i] ?? 0;
@@ -398,7 +379,6 @@ export function summarizeAyahFeedback(params: {
     }
   }
 
-  // 5. Per-word readout (if provided by calibration)
   if (result.words) {
     for (const w of result.words) {
       if (!w.flagged[wordPreset]) continue;
@@ -427,9 +407,6 @@ export function summarizeAyahFeedback(params: {
     }
   }
 
-  // 6. Check words with zero aligned frames on Viterbi timing.
-  // Skip unrecited prefix/suffix words, short 1-2 phoneme particles, AND words whose consonants
-  // were already evaluated by CTC `sites` (`consOmissionChecked`) without flagging deletion/substitution.
   const unrecitedDisplayWords = new Set<number>();
   const enoughSpeechForMidWordOmission =
     isCompleteAyah || alignedWordCount >= Math.max(2, Math.ceil(refWordCount * 0.4));
@@ -452,8 +429,6 @@ export function summarizeAyahFeedback(params: {
       }
       const sitesForWord = result.sites.filter((s) => s.word === rw);
       if (consOmissionChecked && sitesForWord.length > 0) {
-        // CTC forward-backward already checked every consonant in this word and heard them clearly;
-        // do not emit a false `missed` flag from Viterbi timing frame collapsing.
         continue;
       }
       const added = pushNote(rw, 'missed', {
@@ -481,12 +456,14 @@ export function summarizeAyahFeedback(params: {
     const status = severityByDisplayWord.get(d) ?? 'matched';
     const notes = notesByDisplayWord.get(d) ?? [];
     const wordKey = `${ayah}:${d}`;
+    const acousticInsight = insightsByDisplayWord.get(d);
     words[wordKey] = {
       wordKey,
       ayah,
       displayWordIndex: d,
       status,
       notes,
+      ...(acousticInsight ? { acousticInsight } : {}),
     };
     if (status === 'matched') matchedCount++;
     else if (status === 'warning') warningCount++;
@@ -529,10 +506,6 @@ function sliceTensorByMs(
   };
 }
 
-/**
- * Extract full or time-bounded EngineHeads from `session.finish()`.
- * When a take spans one ayah, preserves exact full-tensor bounds (bit-exact with engine vectors).
- */
 export function extractEngineHeadsWindow(
   heads: TajweedHeads,
   windowMs?: { startMs: number; endMs: number; exact?: boolean },

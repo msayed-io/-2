@@ -1,4 +1,4 @@
-import type { CheckStatus, MaddClass, SiteClass, SitePreset } from './types';
+import type { CheckStatus, MaddClass, SiteClass, SitePreset } from '../core/types';
 
 export const SITE_CLASS_LABELS_AR: Record<SiteClass, string> = {
   vowel_sub: 'إبدال حركة',
@@ -84,11 +84,10 @@ export function formatAyahCountAr(count: number): string {
   return `${n} آية`;
 }
 
-/**
- * Canonical 38-unit vocabulary names in Arabic (model token ids 0..37).
- * Used strictly to render human-readable explanations of calibrated EngineResult windows.
- */
-export const UNIT_ID_NAME_AR: Record<number, { bare: string; full: string; kind: 'letter' | 'short_vowel' | 'long_vowel' | 'nasal' | 'other' }> = {
+export const UNIT_ID_NAME_AR: Record<
+  number,
+  { bare: string; full: string; kind: 'letter' | 'short_vowel' | 'long_vowel' | 'nasal' | 'other' }
+> = {
   2: { bare: 'الهمزة', full: 'حرف الهمزة', kind: 'letter' },
   3: { bare: 'الباء', full: 'حرف الباء', kind: 'letter' },
   4: { bare: 'التاء', full: 'حرف التاء', kind: 'letter' },
@@ -187,4 +186,3 @@ export function describeRawLabelTokenAr(rawToken: string): { bare: string; full:
   if (RAW_TOKEN_AR[clean]) return RAW_TOKEN_AR[clean];
   return { bare: clean || 'هذا الموضع', full: clean || 'هذا الموضع' };
 }
-

@@ -1,429 +1,1029 @@
 /**
- * QuranTrackingEngine.ts — The facade that wires everything together.
+ * QuranTrackingEngine.ts — Unified headless brain for live Quran tracking,
+ * microphone PCM streaming (with software mute), phonetic alignment & pace estimation,
+ * calibrated post-take Tajweed evaluation, HighlightStore, and MasteryTracker.
  *
- * This is the single class the web app / Capacitor app talks to. It composes:
- *
- *   TajweedModelManager (modelManager.ts)  — warm singleton + instant mic
- *   AlignmentEngine     (alignmentEngine.ts) — strict lip-sync capsule
- *   ReanchorEngine      (reanchorEngine.ts)  — hesitation/correction/re-anchor
- *   TajweedEvaluator    (tajweedEvaluator.ts) — calibration-bound tajweed check
- *   HighlightStore      (highlightStore.ts)  — Natlu's verdict store
- *
- * Mic-button flow (Natlu `_toggleRecord` + the brief's instant-start rule):
- *   1. Page load:      engine.init() → background prewarm (progress UI first run only)
- *   2. Mic press:      engine.startRecitation(surah, ayah) → model.listen() at
- *                      once (0ms when warm; no "preparing" screen after first load)
- *   3. While reciting: session.chunks → alignment (strict lip-sync) → events:
- *                      onWordChange / onWordProgress / onAyahComplete
- *   4. Mic press off / silence: session.finish() → whole-take heads →
- *                      tajweed evaluator (calibration-bound) → per-word
- *                      verdicts into HighlightStore → onWordEvaluated +
- *                      onAyahComplete for the UI's colours.
- *
- * NOTE on "onWordEvaluated": the v4 docs are explicit — "After the take.
- * Flags come from the whole take, once it has ended. While the learner recites,
- * show what was heard." So verdict events fire when a take finishes (per ayah);
- * live progress is carried by onWordChange/onWordProgress. This is what keeps
- * false positives at the calibrated 0.5% target — judging single chunks would
- * violate "the thresholds were fitted on whole takes".
+ * Zero React/framework dependencies: integrates directly with React (via a tiny
+ * `useSyncExternalStore` hook), Vanilla TS, Capacitor, or Worker tests.
  */
 
+import { evaluateTake } from './evaluation/feedbackEngine';
+import { extractEngineHeadsWindow, summarizeAyahFeedback } from './evaluation/wordFeedback';
+import { formatSdkErrorAr, TajweedModelManager, type MicHandle, type ModelManagerOptions } from './core/modelManager';
 import {
-  AyahPhoneticJoin,
-  DecodedLayer,
+  buildEngineInputFromReference,
+  ReferenceManager,
+  type EngineVerseLike,
+} from './core/referenceManager';
+import {
+  collectOptInChecks,
+  formatReadinessLabelAr,
+  readCalibrationContext,
+  summarizeCalibrationStatuses,
+} from './core/sessionConfig';
+import { MasteryTracker, type WordFeedbackCollection } from './memory/masteryTracker';
+import {
+  alignStreamingTake,
+  buildPhonemeTimeline,
+  createInitialAlignState,
+  mapRefWordToDisplayWordIndex,
+  type LiveAlignState,
+  type PhonemeTimeline,
+} from './tracking/liveAligner';
+import type {
+  AyahEvaluationRecord,
+  CachedAyahReference,
+  CalibrationData,
+  EngineFormattedError,
+  EngineReadinessPhase,
   EngineStatus,
-  ReciterError,
-  ReferenceUnits,
-  TajweedChunk,
+  LiveTrackingSnapshot,
+  LiveWordMatchStatus,
+  MasterySummary,
+  ModelRuntimeInfo,
+  OriginCheckResult,
+  RecitedOutcome,
+  SelfCheckReport,
+  SitePreset,
+  StreamingContextMode,
+  TakeEvaluationState,
+  TajweedClip,
+  TajweedDiagnosis,
   TajweedHeads,
-  TajweedSession,
-  TrackingEngineEvents,
-  WordEvaluation,
-  WordProgress,
-  WordStatus,
-} from './types';
-import {
-  DEFAULT_ENGINE_CONFIG,
-  EngineConfig,
-  hydrateReciterError,
-} from './config';
-import { TajweedModelManager, ModelManagerOptions } from './modelManager';
-import { AlignmentEngine } from './alignmentEngine';
-import { ReanchorEngine } from './reanchorEngine';
-import { TajweedEvaluator, TakeEvaluation } from './tajweedEvaluator';
-import { HighlightStore } from './highlightStore';
+  TajweedModel,
+  TajweedToken,
+} from './core/types';
 
-export interface QuranTrackingEngineOptions extends TrackingEngineEvents {
-  /** your WEB key (qlk_v1_…) */
-  key: string;
-  config?: Partial<EngineConfig>;
-  /** first-load-only download progress 0..1 */
-  onModelProgress?: (fraction: number, loadedBytes: number, totalBytes: number) => void;
-  /** status transitions for the mic button UI */
-  onStatus?: (s: EngineStatus, detail?: string) => void;
-  /** web first-run bandwidth consent (Natlu showModelDownload dialog) */
-  requestDownloadConsent?: () => Promise<boolean>;
-  /** model already in browser storage? (Natlu web prewarm branch) */
-  isModelCached?: () => Promise<boolean>;
-  /** build-time quran-tajweed-phonetics join provider (madd/geminate) */
-  phoneticJoinProvider?: (surah: number, ayah: number) => AyahPhoneticJoin | null;
-  /** Natlu verse.wordRules provider (rule hydration) */
-  wordRulesProvider?: (
-    surah: number,
-    ayah: number,
-    wordIndex: number,
-  ) => { ruleId: number; nameAr: string; nameEn: string; goldenLen: number }[];
-  /** riwaya guard — only 'hafs' is judged; default 'hafs' */
-  riwaya?: string;
-  /** optional external reference provider (defaults to model.reference.units) */
-  referenceProvider?: (surah: number, ayah: number) => Promise<ReferenceUnits> | ReferenceUnits;
-  /** debug hook for reanchor events */
-  onReanchor?: (reason: string, fromWord: number, toWord: number) => void;
+export interface TrackingEnginePreferences {
+  preset?: SitePreset;
+  optInUnverified?: boolean;
+  includeExperimentalTajweed?: boolean;
+  contextMode?: StreamingContextMode;
+}
+
+export interface QuranTrackingEngineOptions extends TrackingEnginePreferences {
+  /** Web API key (`qlk_v1_...`). Reads `VITE_QURANLAB_KEY` if omitted. */
+  key?: string;
+  appVersion?: string;
+  appBuild?: string;
+  /** Optional dependency injection for headless unit tests. */
+  clientFactory?: ModelManagerOptions['clientFactory'];
+  micFactory?: () => Promise<MicHandle>;
+  onEnergy?: (energy: number) => void;
+  /** Automatically prewarm SDK model when constructed. Default: false (caller invokes init()). */
+  autoInit?: boolean;
+}
+
+export interface TrackingEngineSnapshot {
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  readinessPhase: EngineReadinessPhase;
+  readinessLabelAr: string;
+  loadingLabel: string;
+  downloadProgress: number;
+  error: EngineFormattedError | null;
+  originCheck: OriginCheckResult | null;
+  diagnosis: TajweedDiagnosis | null;
+  sampleClips: readonly TajweedClip[];
+  modelInfo: ModelRuntimeInfo | null;
+  selfCheck: SelfCheckReport | null;
+  listening: boolean;
+  activeSource: 'mic' | 'clip' | null;
+  evaluating: boolean;
+  heardText: string;
+  settledTokens: TajweedToken[];
+  pendingTokens: TajweedToken[];
+  isFinal: boolean;
+  tracking: LiveTrackingSnapshot | null;
+  lastTake: TakeEvaluationState | null;
+  wordFeedbackState: WordFeedbackCollection;
+  masterySummary: MasterySummary;
+  preset: SitePreset;
+  optInUnverified: boolean;
+  includeExperimentalTajweed: boolean;
+  contextMode: StreamingContextMode;
+}
+
+interface RawTakeRecord {
+  model: TajweedModel;
+  heads: TajweedHeads;
+  surah: number;
+  startAyah: number;
+  startWordIndex: number;
+  visitedAyahs: number[];
+  ayahSpansMs: Record<number, { startMs: number; endMs: number }>;
+  finalAlign: LiveAlignState | null;
+  contextNameUsed: string;
+  finalText: string;
+  clipName: string | null;
+  verses?: EngineVerseLike[];
 }
 
 export class QuranTrackingEngine {
-  readonly config: EngineConfig;
-  readonly store: HighlightStore;
   readonly modelManager: TajweedModelManager;
-  readonly alignment: AlignmentEngine;
-  readonly reanchor: ReanchorEngine;
+  readonly referenceManager: ReferenceManager;
+  readonly masteryTracker: MasteryTracker;
 
-  private readonly opts: QuranTrackingEngineOptions;
-  private _events: TrackingEngineEvents;
-  private _evaluator: TajweedEvaluator | null = null;
-  private _session: TajweedSession | null = null;
-  private _consuming = false;
-  private _recording = false;
-  private _current: { surah: number; ayah: number } = { surah: 0, ayah: 0 };
-  /** decoded text of the active take (what was heard, for the UI) */
-  private _heardText = '';
-  /** Natlu: software mute while verse audio plays (set by the app) */
-  private _verseAudioPlaying = false;
+  private readonly listeners = new Set<() => void>();
+  private readonly onEnergyCallback?: (energy: number) => void;
 
-  constructor(opts: QuranTrackingEngineOptions) {
-    this.opts = opts;
-    this.config = { ...DEFAULT_ENGINE_CONFIG, ...(opts.config ?? {}) };
-    this._events = {
-      onWordChange: opts.onWordChange,
-      onWordProgress: opts.onWordProgress,
-      onWordEvaluated: opts.onWordEvaluated,
-      onAyahComplete: opts.onAyahComplete,
-      onModelProgress: opts.onModelProgress,
-      onStatus: opts.onStatus,
-    };
-    this.store = new HighlightStore();
-    this.modelManager = TajweedModelManager.instance({
+  private timeline: PhonemeTimeline | null = null;
+  private alignState: LiveAlignState | null = null;
+  private displayCountByAyah = new Map<number, number>();
+  private refCountByAyah = new Map<number, number>();
+  private lastActivityAtMs = 0;
+  private lastTokenSignature = '';
+  private lastTakeRaw: RawTakeRecord | null = null;
+  private dismissedKeys = new Set<string>();
+  private currentSurah = 1;
+  private originCheckedOnce = false;
+
+  private uiStatus: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
+  private loadingLabel = '';
+  private downloadProgress = 0;
+  private error: EngineFormattedError | null = null;
+  private originCheck: OriginCheckResult | null = null;
+  private diagnosis: TajweedDiagnosis | null = null;
+  private sampleClips: readonly TajweedClip[] = [];
+  private modelInfo: ModelRuntimeInfo | null = null;
+  private selfCheck: SelfCheckReport | null = null;
+  private listening = false;
+  private activeSource: 'mic' | 'clip' | null = null;
+  private evaluating = false;
+  private heardText = '';
+  private settledTokens: TajweedToken[] = [];
+  private pendingTokens: TajweedToken[] = [];
+  private isFinal = false;
+  private tracking: LiveTrackingSnapshot | null = null;
+  private lastTake: TakeEvaluationState | null = null;
+
+  private preset: SitePreset;
+  private optInUnverified: boolean;
+  private includeExperimentalTajweed: boolean;
+  private contextMode: StreamingContextMode;
+
+  private cachedSnapshot: TrackingEngineSnapshot | null = null;
+
+  constructor(opts: QuranTrackingEngineOptions = {}) {
+    this.preset = opts.preset ?? 'strict';
+    this.optInUnverified = opts.optInUnverified ?? false;
+    this.includeExperimentalTajweed = opts.includeExperimentalTajweed ?? false;
+    this.contextMode = opts.contextMode ?? 'accurate';
+    this.onEnergyCallback = opts.onEnergy;
+
+    this.referenceManager = new ReferenceManager();
+    this.masteryTracker = new MasteryTracker();
+    this.modelManager = new TajweedModelManager({
       key: opts.key,
-      config: this.config,
-      onStatus: (s) => this._events.onStatus?.(s),
-      onModelProgress: opts.onModelProgress,
-      requestDownloadConsent: opts.requestDownloadConsent,
-      isModelCached: opts.isModelCached,
-    } as ModelManagerOptions);
-    const refProvider =
-      opts.referenceProvider ??
-      (async (surah: number, ayah: number) => {
-        const model = await this.modelManager.getModel();
-        if (model.reference) {
-          return model.reference.units(surah, ayah);
-        }
-        // Engine doc "When the engine cannot run — No reference": "the units of
-        // the ayah come from the same dataset join, which gives exactly the
-        // units model.reference gives for this vocabulary" — so fall back to
-        // the supplied join's units when the app built them in.
-        const join = opts.phoneticJoinProvider?.(surah, ayah) as
-          | (AyahPhoneticJoin & { units?: number[]; wordOfUnit?: number[]; words?: number })
-          | null;
-        if (join && Array.isArray(join.units)) {
-          return {
-            units: join.units,
-            wordOfUnit: join.wordOfUnit ?? [],
-            words: join.words ?? 0,
-          } as ReferenceUnits;
-        }
-        throw new Error(
-          'reference_missing: model.reference is null — provide phoneticJoinProvider with units.',
-        );
-      });
-    this.alignment = new AlignmentEngine(this.config, refProvider);
-    this.alignment.setHandlers({
-      onWordChange: (s, a, w) => this._events.onWordChange?.(s, a, w),
-      onWordProgress: (p) => this._events.onWordProgress?.(p),
-      onAyahSettled: () => {
-        // The ayah's words are all settled — the capsule completed the ayah.
-        // (Tajweed verdicts still wait for finish(); the UI may advance here.)
+      appVersion: opts.appVersion,
+      appBuild: opts.appBuild,
+      contextMode: this.contextMode,
+      clientFactory: opts.clientFactory,
+      micFactory: opts.micFactory,
+      onStatus: (engineStatus: EngineStatus) => {
+        this.syncStatusFromManager(engineStatus);
+      },
+      onEnergy: (energy: number) => {
+        this.onEnergyCallback?.(energy);
       },
     });
-    this.reanchor = new ReanchorEngine(this.config, this.alignment, {
-      onAyahComplete: (surah, ayah) => this._events.onAyahComplete?.({ surah, ayah }),
-      onReanchor: opts.onReanchor,
-    });
+
+    if (opts.autoInit) {
+      void this.ensureReady().catch(() => {});
+    }
   }
 
-  /* ── lifecycle ─────────────────────────────────────────────────────────── */
+  /* ── Reactive store protocol (`useSyncExternalStore` compatible) ── */
 
-  /** Page-load hook: arm the background prewarm + visibility binding. */
-  init(): () => void {
-    this.modelManager.bindVisibility();
-    this.modelManager.schedulePrewarm();
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
     return () => {
-      this.modelManager.dispose().catch(() => {});
+      this.listeners.delete(listener);
     };
+  };
+
+  private emit(): void {
+    this.cachedSnapshot = null;
+    for (const listener of this.listeners) {
+      listener();
+    }
   }
 
-  get status(): EngineStatus {
-    return this.modelManager.status;
-  }
-  get isRecording(): boolean {
-    return this._recording;
-  }
-  get heardText(): string {
-    return this._heardText;
-  }
-  /** Natlu parity: coordinate settled → views may follow the capsule. */
-  get isCoordinateSettled(): boolean {
-    return this.reanchor.isCoordinateSettled;
+  getAudioEnergy(): number {
+    return this.modelManager.audioEnergy;
   }
 
-  setEvents(events: Partial<TrackingEngineEvents>): void {
-    Object.assign(this._events, events);
+  getSnapshot = (): TrackingEngineSnapshot => {
+    if (this.cachedSnapshot) return this.cachedSnapshot;
+
+    const readinessPhase: EngineReadinessPhase = this.listening
+      ? 'listening'
+      : this.evaluating
+        ? 'processing'
+        : this.uiStatus === 'loading' || this.uiStatus === 'idle'
+          ? 'loading'
+          : this.uiStatus === 'error'
+            ? 'error'
+            : 'ready';
+
+    const wordFeedbackState = this.masteryTracker.getFeedbackCollection();
+    const masterySummary = this.masteryTracker.getMasterySummary(this.currentSurah);
+
+    this.cachedSnapshot = {
+      status: this.uiStatus,
+      readinessPhase,
+      readinessLabelAr: formatReadinessLabelAr(readinessPhase),
+      loadingLabel: this.loadingLabel,
+      downloadProgress: this.downloadProgress,
+      error: this.error,
+      originCheck: this.originCheck,
+      diagnosis: this.diagnosis,
+      sampleClips: this.sampleClips,
+      modelInfo: this.modelInfo,
+      selfCheck: this.selfCheck,
+      listening: this.listening,
+      activeSource: this.activeSource,
+      evaluating: this.evaluating,
+      heardText: this.heardText,
+      settledTokens: this.settledTokens,
+      pendingTokens: this.pendingTokens,
+      isFinal: this.isFinal,
+      tracking: this.tracking,
+      lastTake: this.lastTake,
+      wordFeedbackState,
+      masterySummary,
+      preset: this.preset,
+      optInUnverified: this.optInUnverified,
+      includeExperimentalTajweed: this.includeExperimentalTajweed,
+      contextMode: this.contextMode,
+    };
+    return this.cachedSnapshot;
+  };
+
+  private syncStatusFromManager(engineStatus: EngineStatus): void {
+    if (engineStatus === 'initializing' || engineStatus === 'downloading' || engineStatus === 'warming') {
+      if (this.uiStatus !== 'loading') {
+        this.uiStatus = 'loading';
+        this.loadingLabel = 'جاري تجهيز المحرك الصوتي...';
+        this.downloadProgress = Math.max(this.downloadProgress, 20);
+        this.emit();
+      }
+    } else if (engineStatus === 'ready') {
+      this.uiStatus = 'ready';
+      this.loadingLabel = 'جاهز للتلاوة';
+      this.downloadProgress = 100;
+      this.modelInfo = this.modelManager.modelInfo;
+      this.sampleClips = this.modelManager.sampleClips;
+      this.diagnosis = this.modelManager.diagnosis;
+      this.emit();
+    } else if (engineStatus === 'error') {
+      this.uiStatus = 'error';
+      this.emit();
+    }
   }
 
-  /** Natlu software mute: tell the engine when verse audio is playing. */
+  /* ── Initialization & Diagnostics ── */
+
+  async runOriginCheck(): Promise<OriginCheckResult | null> {
+    if (this.originCheckedOnce && this.originCheck) return this.originCheck;
+    this.originCheckedOnce = true;
+    const { result, error } = await this.modelManager.runOriginCheck();
+    if (result) this.originCheck = result;
+    if (error) this.error = error;
+    this.emit();
+    return result;
+  }
+
+  async ensureReady() {
+    if (this.modelManager.loadedClient && this.modelManager.loadedModel) {
+      this.uiStatus = 'ready';
+      this.loadingLabel = 'جاهز للتلاوة';
+      this.downloadProgress = 100;
+      this.modelInfo = this.modelManager.modelInfo;
+      this.sampleClips = this.modelManager.sampleClips;
+      this.diagnosis = this.modelManager.diagnosis;
+      this.emit();
+      return {
+        client: this.modelManager.loadedClient,
+        model: this.modelManager.loadedModel,
+      };
+    }
+
+    this.uiStatus = 'loading';
+    this.error = null;
+    this.loadingLabel = 'جاري تهيئة بيئة المعالجة...';
+    this.downloadProgress = 15;
+    this.emit();
+
+    try {
+      const res = await this.modelManager.ensureReady();
+      this.uiStatus = 'ready';
+      this.loadingLabel = 'جاهز للتلاوة';
+      this.downloadProgress = 100;
+      this.modelInfo = this.modelManager.modelInfo;
+      this.sampleClips = this.modelManager.sampleClips;
+      this.diagnosis = this.modelManager.diagnosis;
+      this.emit();
+      return res;
+    } catch (err) {
+      const formatted = formatSdkErrorAr(err);
+      this.error = formatted;
+      this.uiStatus = 'error';
+      this.loadingLabel = 'تعذر تجهيز النموذج';
+      this.emit();
+      throw err;
+    }
+  }
+
+  async refreshDiagnosis(): Promise<TajweedDiagnosis | null> {
+    const d = await this.modelManager.refreshDiagnosis();
+    if (d) {
+      this.diagnosis = d;
+      this.emit();
+    }
+    return d;
+  }
+
+  async runSelfCheck(): Promise<SelfCheckReport | null> {
+    const report = await this.modelManager.runSelfCheck(this.listening);
+    if (report) {
+      this.diagnosis = this.modelManager.diagnosis;
+      this.selfCheck = report;
+      this.emit();
+    }
+    return report;
+  }
+
+  /* ── Preferences & Runtime Controls ── */
+
   setVerseAudioPlaying(playing: boolean): void {
-    this._verseAudioPlaying = playing;
+    this.modelManager.setVerseAudioPlaying(playing);
   }
 
-  /** Natlu `setManualAyah`: choose the active ayah (opens the retarget window). */
-  async setAyah(surah: number, ayah: number): Promise<void> {
-    this._current = { surah, ayah };
-    await this.reanchor.setTargetAyah(surah, ayah);
+  setPreset(nextPreset: SitePreset): void {
+    if (this.preset === nextPreset) return;
+    this.preset = nextPreset;
+    if (this.lastTake && !this.listening) {
+      this.rehydrateTakeFeedbackIntoTracker(this.lastTake, nextPreset);
+    }
+    this.emit();
   }
 
-  /* ── mic button ────────────────────────────────────────────────────────── */
-
-  /**
-   * Natlu `_toggleRecord` start-branch, verbatim semantics:
-   *  - clear THIS ayah's highlights forward (previous ayahs preserved),
-   *  - warm model is ALREADY ready → listen() opens instantly (no preparing
-   *    screen after the first load; first load shows download progress only),
-   *  - the take streams chunks into the strict lip-sync alignment engine.
-   */
-  async startRecitation(surah?: number, ayah?: number): Promise<void> {
-    if (this._recording) return;
-    if (surah != null && ayah != null) {
-      this._current = { surah, ayah };
+  setOptInUnverified(value: boolean): void {
+    if (this.optInUnverified === value) return;
+    this.optInUnverified = value;
+    this.emit();
+    if (this.lastTakeRaw && !this.listening) {
+      void this.evaluateWholeTake({
+        ...this.lastTakeRaw,
+        activePreset: this.preset,
+        includeUnverified: value,
+        includeExpTajweed: this.includeExperimentalTajweed,
+      });
     }
-    if (this._current.surah < 1 || this._current.ayah < 1) {
-      throw new Error('invalid_argument: call startRecitation(surah, ayah) first.');
+  }
+
+  setIncludeExperimentalTajweed(value: boolean): void {
+    if (this.includeExperimentalTajweed === value) return;
+    this.includeExperimentalTajweed = value;
+    this.emit();
+    if (this.lastTakeRaw && !this.listening) {
+      void this.evaluateWholeTake({
+        ...this.lastTakeRaw,
+        activePreset: this.preset,
+        includeUnverified: this.optInUnverified,
+        includeExpTajweed: value,
+      });
     }
+  }
 
-    // Natlu's order (main.dart _toggleRecord): mic permission → ensure engine
-    // ready → ONLY THEN touch the highlights. If the user declines the first-
-    // run download, nothing has been cleared.
-    const ready = await this.modelManager.ensureEngineReady();
-    if (!ready) {
-      throw new Error('needs_connection: model not ready and download was declined or failed.');
+  setContextMode(mode: StreamingContextMode): void {
+    if (this.contextMode === mode) return;
+    this.contextMode = mode;
+    this.modelManager.setContextMode(mode);
+    this.modelInfo = this.modelManager.modelInfo;
+    this.emit();
+  }
+
+  warmAyahReferences(surah: number, ayah: number, verses?: EngineVerseLike[]): void {
+    this.referenceManager.warmAyahReferences(this.modelManager.loadedModel, surah, ayah, verses);
+  }
+
+  setManualCursor(surah: number, ayah: number, wordIndex = 0): void {
+    this.currentSurah = surah;
+    this.tracking = {
+      activeAyah: ayah,
+      activeWordIndex: wordIndex,
+      activeWordKey: `${ayah}:${wordIndex}`,
+      subwordProgress: 0.12,
+      estimatedTransitionMs: this.tracking?.estimatedTransitionMs ?? 115,
+      phonemesPerSec: this.tracking?.phonemesPerSec ?? null,
+      skippedWordKeys: [],
+      committedWords: {},
+      lastActivityAtMs: Date.now(),
+      reanchored: false,
+      visitedAyahs: [ayah],
+    };
+    this.emit();
+  }
+
+  dismissWordFeedback(wordKey: string): void {
+    this.dismissedKeys.add(wordKey);
+    this.masteryTracker.dismissWord(this.currentSurah, wordKey);
+    if (this.tracking) {
+      const nextCommitted = { ...this.tracking.committedWords };
+      if (nextCommitted[wordKey] && nextCommitted[wordKey] !== 'matched') {
+        delete nextCommitted[wordKey];
+      }
+      this.tracking = {
+        ...this.tracking,
+        skippedWordKeys: this.tracking.skippedWordKeys.filter((k) => k !== wordKey),
+        committedWords: nextCommitted,
+      };
     }
-    const model = this.modelManager.model!;
+    this.emit();
+  }
 
-    // Natlu: "Only clear highlighting when the reciter presses the record
-    // button: the current verse and any verse coming after it clears… verses
-    // before are strictly preserved."
-    this.store.clearSurahFromAyah(this._current.surah, this._current.ayah);
+  clearFeedback(): void {
+    this.lastTake = null;
+    this.lastTakeRaw = null;
+    this.dismissedKeys.clear();
+    this.masteryTracker.clearSurah(this.currentSurah);
+    this.tracking = null;
+    this.emit();
+  }
 
-    // Build the evaluator bound to THIS model's calibration (never copied numbers).
-    this._evaluator = new TajweedEvaluator({
-      model,
-      config: this.config,
-      diagnoseContext: this.modelManager.diagnosedContext,
-      phoneticJoinProvider: this.opts.phoneticJoinProvider,
-      wordRulesProvider: this.opts.wordRulesProvider,
-      riwaya: this.opts.riwaya,
-      isRetargeting: () => this.reanchor.isRetargeting,
+  /* ── Take Lifecycle: Start, Stream, Stop, Cancel, Evaluate ── */
+
+  private toDisplayTrackingSnapshot(state: LiveAlignState): LiveTrackingSnapshot {
+    const refCount = this.refCountByAyah.get(state.activeAyah) ?? 1;
+    const dispCount = this.displayCountByAyah.get(state.activeAyah) ?? refCount;
+    const dispWordIdx = mapRefWordToDisplayWordIndex(state.activeWordIndex, refCount, dispCount);
+
+    const mappedSkipped = state.skippedWordKeys.map((k) => {
+      const [aStr, wStr] = k.split(':');
+      const aNum = Number(aStr);
+      const wNum = Number(wStr);
+      const rc = this.refCountByAyah.get(aNum) ?? 1;
+      const dc = this.displayCountByAyah.get(aNum) ?? rc;
+      return `${aNum}:${mapRefWordToDisplayWordIndex(wNum, rc, dc)}`;
     });
 
-    // Load the ayah's expected units BEFORE listening (mushaf-exact matching).
-    await this.reanchor.setTargetAyah(this._current.surah, this._current.ayah);
-    this.alignment.startNewTake();
-
-    // Open the take — instant when warm (0ms perceived).
-    this._heardText = '';
-    this._session = await this.modelManager.startTake();
-    this._recording = true;
-    this._consumeChunks(this._session).catch(() => {});
-  }
-
-  /**
-   * Natlu `_toggleRecord` stop-branch: finish the take, run the calibrated
-   * check on the WHOLE-TAKE heads, deliver per-word verdicts.
-   */
-  async stopRecitation(): Promise<TakeEvaluation | null> {
-    if (!this._session || !this._recording) return null;
-    this._recording = false;
-    const session = this._session;
-    this._session = null;
-    this._consuming = false;
-
-    let heads: TajweedHeads;
-    try {
-      heads = await this.modelManager.endTake(session);
-    } catch {
-      return null;
-    }
-    if (!this._evaluator) return null;
-
-    const { surah, ayah } = this._current;
-    let evaluation: TakeEvaluation;
-    try {
-      evaluation = await this._evaluator.evaluate(surah, ayah, heads);
-    } catch {
-      return null;
-    }
-    this._applyEvaluation(evaluation);
-    return evaluation;
-  }
-
-  /** Cancel the take without judging (e.g. the user navigated away). */
-  async cancelRecitation(): Promise<void> {
-    this._recording = false;
-    this._consuming = false;
-    this._session = null;
-    await this.modelManager.cancelTake();
-  }
-
-  /* ── chunk consumption (the heart of the live capsule) ─────────────────── */
-
-  private async _consumeChunks(session: TajweedSession): Promise<void> {
-    this._consuming = true;
-    try {
-      for await (const chunk of session.chunks) {
-        if (!this._consuming) break;
-        this._ingestChunk(chunk);
-      }
-    } catch {
-      /* interrupted / cancelled — the take is over; UI handles status */
-    }
-  }
-
-  private _ingestChunk(chunk: TajweedChunk): void {
-    // Natlu software mute: never hear the speaker while verse audio plays.
-    if (this._verseAudioPlaying) return;
-
-    const decoded: DecodedLayer | undefined = chunk.decoded;
-    if (!decoded) return;
-    this._heardText = decoded.text ?? this._heardText;
-
-    // Strict lip-sync ingestion (settled lock + trusted live phonemes).
-    this.alignment.ingestChunk(decoded);
-    // Hesitation / self-correction / re-read policy (narrow windows only).
-    this.reanchor.handleChunk(decoded);
-  }
-
-  /* ── verdict delivery (Natlu _ingestAyah semantics) ────────────────────── */
-
-  private _applyEvaluation(evaluation: TakeEvaluation): void {
-    const { surah, ayah } = evaluation;
-
-    if (evaluation.heardOnly) {
-      // No flags may be shown — "show what was heard" only. We still mark the
-      // spoken words neutral (Natlu status 4) so the UI can un-blur them.
-      for (let w = 0; w < evaluation.words.length; w++) {
-        if (!this.store.isRead(surah, ayah, w)) {
-          this.store.markNeutral(surah, ayah, w);
-        }
-      }
-    } else {
-      for (const wv of evaluation.words) {
-        const prev = this.store.getWordStatus(surah, ayah, wv.wordIndex);
-        if (prev === 1 && wv.status === WordStatus.Yellow) {
-          // Natlu: green may be downgraded to yellow with tajweed errors.
-          this.store.markYellow(surah, ayah, wv.wordIndex, wv.errors);
-        } else if (prev === 0) {
-          if (wv.status === WordStatus.Yellow) {
-            this.store.markYellow(surah, ayah, wv.wordIndex, wv.errors);
-          } else if (wv.status === WordStatus.Green) {
-            this.store.markGreen(surah, ayah, wv.wordIndex);
-          } else if (wv.status === WordStatus.Red) {
-            this.store.markRed(surah, ayah, wv.wordIndex);
-          } else {
-            this.store.markNeutral(surah, ayah, wv.wordIndex);
-          }
-        }
-        const ev: WordEvaluation = {
-          surah,
-          ayah,
-          wordIndex: wv.wordIndex,
-          status: this.store.getWordStatus(surah, ayah, wv.wordIndex) as WordStatus,
-          errors: this.store.errorsFor(surah, ayah, wv.wordIndex) ?? [],
-        };
-        this._events.onWordEvaluated?.(ev);
-      }
+    const mappedCommitted: Record<string, LiveWordMatchStatus> = {};
+    for (const entry of Object.values(state.committedWords)) {
+      const rc = this.refCountByAyah.get(entry.ayah) ?? 1;
+      const dc = this.displayCountByAyah.get(entry.ayah) ?? rc;
+      const dIdx = mapRefWordToDisplayWordIndex(entry.wordIndex, rc, dc);
+      mappedCommitted[`${entry.ayah}:${dIdx}`] = entry.status;
     }
 
-    // Natlu parity: receive completed-ayah marks. The event fires ONCE per
-    // ayah here — the reanchor catch-up only fires for ayahs the coordinate
-    // JUMPED OVER, never for the ayah judged here.
-    const wasCompleted = this.store.completedAyahsFor(surah).has(ayah);
-    this.store.markAyahCompleted(surah, ayah);
-    if (!wasCompleted) {
-      this._events.onAyahComplete?.({ surah, ayah });
-    }
-  }
-
-  /* ── Natlu-compatible queries (pure store reads) ───────────────────────── */
-
-  isWordGreen(surah: number, ayah: number, wordIndex: number): boolean {
-    return this.store.isGreen(surah, ayah, wordIndex);
-  }
-  isWordYellow(surah: number, ayah: number, wordIndex: number): boolean {
-    return this.store.isYellow(surah, ayah, wordIndex);
-  }
-  isWordRed(surah: number, ayah: number, wordIndex: number): boolean {
-    return this.store.isRed(surah, ayah, wordIndex);
-  }
-  isWordNeutral(surah: number, ayah: number, wordIndex: number): boolean {
-    return this.store.isNeutral(surah, ayah, wordIndex);
-  }
-  isWordRead(surah: number, ayah: number, wordIndex: number): boolean {
-    return this.store.isRead(surah, ayah, wordIndex);
-  }
-  getWordStatus(surah: number, ayah: number, wordIndex: number): WordStatus {
-    return this.store.getWordStatus(surah, ayah, wordIndex) as WordStatus;
-  }
-  getWordErrors(surah: number, ayah: number, wordIndex: number): ReciterError[] | null {
-    const list = this.store.errorsFor(surah, ayah, wordIndex);
-    if (!list || list.length === 0) return null;
-    // hydrate each error with canonical rule metadata (Natlu getWordErrors)
-    return list.map((e) =>
-      hydrateReciterError(e, {
-        wordRules: this.opts.wordRulesProvider?.(surah, ayah, wordIndex),
-        config: this.config,
-      }),
-    );
-  }
-  completedAyahsFor(surah: number): Set<number> {
-    return this.store.completedAyahsFor(surah);
-  }
-  hasAyahHighlights(surah: number, ayah: number): boolean {
-    return this.store.hasAyahHighlights(surah, ayah);
-  }
-  clearHighlightsForwardFrom(surah: number, startAyah: number): void {
-    this.store.clearSurahFromAyah(surah, startAyah);
-  }
-
-  /** The active word's live progress, for the floating capsule. */
-  get currentProgress(): WordProgress {
-    const st = this.alignment.state;
     return {
-      surah: st.surah,
-      ayah: st.ayah,
-      wordIndex: st.visualWord,
-      progress: st.progress,
-      startMs: st.wordStartMs,
-      endMs: st.wordEndMs,
-      live: st.live,
+      activeAyah: state.activeAyah,
+      activeWordIndex: dispWordIdx,
+      activeWordKey: `${state.activeAyah}:${dispWordIdx}`,
+      subwordProgress: state.subwordProgress,
+      estimatedTransitionMs: state.estimatedTransitionMs,
+      phonemesPerSec: state.phonemesPerSec,
+      skippedWordKeys: mappedSkipped,
+      committedWords: mappedCommitted,
+      lastActivityAtMs: this.lastActivityAtMs,
+      reanchored: state.reanchored,
+      visitedAyahs: state.visitedAyahs,
     };
+  }
+
+  private rehydrateTakeFeedbackIntoTracker(take: TakeEvaluationState, activePreset: SitePreset): void {
+    const resolveTokenName = (id: number) => this.modelManager.loadedModel?.tokens.name(id) ?? null;
+    const calData = this.modelManager.loadedModel?.calibration?.json as CalibrationData | undefined;
+    const resolvedCal = calData ? readCalibrationContext(calData, take.contextName) : null;
+
+    for (const rec of take.ayahResults) {
+      const summary = summarizeAyahFeedback({
+        ayah: rec.ayah,
+        refWordCount: rec.refWordCount,
+        displayWordCount: rec.displayWordCount,
+        result: rec.result,
+        preset: activePreset,
+        calibrationStatus: rec.calibrationStatus,
+        calibrationContext: resolvedCal?.context ?? null,
+        tokenName: resolveTokenName,
+        refWordUnitCounts: rec.refWordUnitCounts,
+        isCompleteAyah: rec.isCompleteAyah,
+        startWordIndex: rec.startWordIndex,
+        skipFinalWordWasl: rec.skipFinalWordWasl,
+        consOmissionChecked: rec.consOmissionChecked,
+      });
+      this.masteryTracker.ingestAyahFeedback(take.surah, summary, this.dismissedKeys);
+    }
+  }
+
+  private async evaluateWholeTake(params: {
+    model: TajweedModel;
+    heads: TajweedHeads;
+    surah: number;
+    startAyah: number;
+    startWordIndex?: number;
+    visitedAyahs: number[];
+    ayahSpansMs: Record<number, { startMs: number; endMs: number }>;
+    finalAlign: LiveAlignState | null;
+    contextNameUsed: string;
+    finalText: string;
+    clipName: string | null;
+    activePreset: SitePreset;
+    includeUnverified: boolean;
+    includeExpTajweed: boolean;
+    verses?: EngineVerseLike[];
+  }): Promise<{
+    state: TakeEvaluationState | null;
+    fromAyah: number;
+    toAyah: number;
+    outcome?: RecitedOutcome;
+    perAyah?: Record<number, RecitedOutcome>;
+  }> {
+    const {
+      model,
+      heads,
+      surah,
+      startAyah,
+      startWordIndex = 0,
+      visitedAyahs,
+      ayahSpansMs,
+      finalAlign,
+      contextNameUsed,
+      finalText,
+      clipName,
+      activePreset,
+      includeUnverified,
+      includeExpTajweed,
+      verses,
+    } = params;
+
+    if (!model.calibration || !model.reference) {
+      return { state: null, fromAyah: startAyah, toAyah: startAyah };
+    }
+
+    this.evaluating = true;
+    this.emit();
+
+    try {
+      const calData = model.calibration.json as unknown as CalibrationData;
+      const resolved = readCalibrationContext(calData, contextNameUsed);
+      if (!resolved) {
+        return { state: null, fromAyah: startAyah, toAyah: startAyah };
+      }
+      const { contextName, context: ctx } = resolved;
+
+      const optInList = collectOptInChecks(ctx, includeUnverified, {
+        includeExperimentalTajweed: includeExpTajweed,
+      });
+      const calibrationStatus = summarizeCalibrationStatuses(ctx);
+      const consOmissionChecked =
+        optInList.includes('cons_del') ||
+        optInList.includes('cons_sub') ||
+        calibrationStatus.sites.cons_del === 'validated' ||
+        calibrationStatus.sites.cons_sub === 'validated';
+
+      const committedAyahs = new Set<number>([startAyah]);
+      if (finalAlign) {
+        for (const commit of Object.values(finalAlign.committedWords)) {
+          committedAyahs.add(commit.ayah);
+        }
+        committedAyahs.add(finalAlign.activeAyah);
+      }
+
+      const rawAyahs =
+        visitedAyahs.length > 0
+          ? Array.from(new Set(visitedAyahs)).filter(
+              (a) => a === startAyah || committedAyahs.has(a),
+            )
+          : [startAyah];
+      const targetAyahs = rawAyahs.length > 0 ? rawAyahs.sort((a, b) => a - b) : [startAyah];
+      const fromAyah = targetAyahs[0];
+      const toAyah = targetAyahs[targetAyahs.length - 1];
+      const isSingleAyah = targetAyahs.length === 1;
+      const resolveTokenName = (id: number) => model.tokens.name(id) ?? null;
+
+      const ayahResults: AyahEvaluationRecord[] = [];
+      const perAyahOutcome: Record<number, RecitedOutcome> = {};
+      const allRules = new Set<string>();
+      let totalMistakes = 0;
+
+      for (let idx = 0; idx < targetAyahs.length; idx++) {
+        const a = targetAyahs[idx];
+        const cached = await this.referenceManager.loadSingleAyahReference(model, surah, a, verses);
+        if (!cached) continue;
+
+        const spanMs = ayahSpansMs[a];
+        const prevSpanMs = idx > 0 ? ayahSpansMs[targetAyahs[idx - 1]] : undefined;
+        const nextSpanMs = idx + 1 < targetAyahs.length ? ayahSpansMs[targetAyahs[idx + 1]] : undefined;
+
+        if (!isSingleAyah && a !== startAyah && (!spanMs || spanMs.endMs - spanMs.startMs < 160)) {
+          continue;
+        }
+
+        let windowMs: { startMs: number; endMs: number; exact?: boolean } | undefined;
+        if (!isSingleAyah && spanMs) {
+          let winStart = Math.max(0, spanMs.startMs - 140);
+          let winEnd = spanMs.endMs + 180;
+          if (prevSpanMs && spanMs.startMs >= prevSpanMs.endMs) {
+            const mid = Math.floor((prevSpanMs.endMs + spanMs.startMs) / 2);
+            winStart = Math.max(winStart, mid);
+          }
+          if (nextSpanMs && nextSpanMs.startMs >= spanMs.endMs) {
+            const mid = Math.ceil((spanMs.endMs + nextSpanMs.startMs) / 2);
+            winEnd = Math.min(winEnd, mid);
+          }
+          windowMs = { startMs: winStart, endMs: Math.max(winStart + 80, winEnd), exact: true };
+        }
+
+        const engHeads = extractEngineHeadsWindow(heads, windowMs);
+        if (!engHeads || engHeads.log_probs.frames < 1) continue;
+
+        const input = buildEngineInputFromReference(cached.refUnits, cached.refWords);
+        const result = evaluateTake(engHeads, calData, contextName, input, {
+          optIn: optInList,
+          tokenName: (id) => model.tokens.name(id) ?? String(id),
+        });
+
+        const lastWordThreshold = Math.max(0, cached.refWords.length - 1);
+        const isCompleteAyah =
+          clipName !== null ||
+          a < toAyah ||
+          !finalAlign ||
+          a !== finalAlign.activeAyah ||
+          (finalAlign.activeWordIndex >= lastWordThreshold && finalAlign.subwordProgress >= 0.55) ||
+          Boolean(finalAlign.committedWords[`${a}:${lastWordThreshold}`]);
+
+        const ayahStartWordIndex = a === startAyah ? startWordIndex : 0;
+        const skipFinalWordWasl = Boolean(
+          !isSingleAyah &&
+            a < toAyah &&
+            spanMs &&
+            nextSpanMs &&
+            nextSpanMs.startMs - spanMs.endMs < 450,
+        );
+
+        const refWordUnitCounts = cached.refWords.map((w) => w.units.length);
+        const summary = summarizeAyahFeedback({
+          ayah: a,
+          refWordCount: cached.refWords.length,
+          displayWordCount: cached.displayWordCount,
+          result,
+          preset: activePreset,
+          calibrationStatus,
+          calibrationContext: ctx,
+          tokenName: resolveTokenName,
+          refWordUnitCounts,
+          isCompleteAyah,
+          startWordIndex: ayahStartWordIndex,
+          skipFinalWordWasl,
+          consOmissionChecked,
+        });
+
+        this.masteryTracker.ingestAyahFeedback(surah, summary, this.dismissedKeys);
+
+        perAyahOutcome[a] = summary.outcome;
+        if (!summary.outcome.correct) {
+          totalMistakes += summary.outcome.mistakes ?? 1;
+          for (const r of summary.outcome.rules ?? []) allRules.add(r);
+        }
+
+        ayahResults.push({
+          ayah: a,
+          refWordCount: cached.refWords.length,
+          displayWordCount: cached.displayWordCount,
+          refWordUnitCounts,
+          isCompleteAyah,
+          startWordIndex: ayahStartWordIndex,
+          skipFinalWordWasl,
+          consOmissionChecked,
+          result,
+          calibrationStatus,
+        });
+      }
+
+      if (ayahResults.length === 0) {
+        return { state: null, fromAyah, toAyah };
+      }
+
+      const primaryRecord = ayahResults.find((r) => r.ayah === startAyah) ?? ayahResults[0];
+      const flaggedWords = new Set<number>();
+      for (const s of primaryRecord.result.sites) {
+        if (s.flagged[activePreset]?.site_class) {
+          flaggedWords.add(s.word);
+        }
+      }
+
+      const overallOutcome: RecitedOutcome =
+        totalMistakes === 0
+          ? { correct: true }
+          : {
+              correct: false,
+              mistakes: totalMistakes,
+              rules: Array.from(allRules),
+            };
+
+      const state: TakeEvaluationState = {
+        surah,
+        ayah: primaryRecord.ayah,
+        fromAyah,
+        toAyah,
+        heardText: finalText,
+        clipName,
+        contextName,
+        preset: activePreset,
+        result: primaryRecord.result,
+        ayahResults,
+        calibrationStatus,
+        flaggedWordCount: flaggedWords.size,
+      };
+      this.lastTake = state;
+      this.emit();
+
+      return {
+        state,
+        fromAyah,
+        toAyah,
+        outcome: overallOutcome,
+        perAyah: perAyahOutcome,
+      };
+    } catch {
+      return { state: null, fromAyah: startAyah, toAyah: startAyah };
+    } finally {
+      this.evaluating = false;
+      this.emit();
+    }
+  }
+
+  async runTake(opts: {
+    surah: number;
+    ayah: number;
+    startWordIndex?: number;
+    verses?: EngineVerseLike[];
+    from?: TajweedClip;
+  }): Promise<{ text: string; diagnosis: TajweedDiagnosis | null } | null> {
+    if (this.listening) return null;
+    await this.modelManager.closeActiveSession();
+
+    const startWord = opts.startWordIndex ?? 0;
+    this.currentSurah = opts.surah;
+    this.error = null;
+    this.heardText = '';
+    this.settledTokens = [];
+    this.pendingTokens = [];
+    this.isFinal = false;
+    this.lastTake = null;
+    this.lastTakeRaw = null;
+
+    // Preserve earlier ayahs & prefix words when retrying mid-ayah!
+    this.masteryTracker.beginTakeAt(opts.surah, opts.ayah, startWord);
+    for (const k of [...this.dismissedKeys]) {
+      const [aStr, wStr] = k.split(':');
+      const aNum = Number(aStr);
+      const wNum = Number(wStr);
+      if (aNum > opts.ayah || (aNum === opts.ayah && wNum >= startWord)) {
+        this.dismissedKeys.delete(k);
+      }
+    }
+
+    try {
+      this.modelManager.prepareTakeFlags();
+      if (!opts.from) {
+        this.listening = true;
+        this.activeSource = 'mic';
+        this.emit();
+      }
+
+      const micPromise = opts.from ? Promise.resolve(null) : this.modelManager.openMicrophone();
+      const readyPromise = this.ensureReady();
+
+      const [mic, { model }] = await Promise.all([micPromise, readyPromise]);
+      if (mic) this.modelManager.attachMic(mic);
+
+      if (this.modelManager.isCancelledBeforeOpen()) {
+        this.modelManager.releaseMic();
+        this.listening = false;
+        this.activeSource = null;
+        this.emit();
+        return null;
+      }
+
+      const primaryRef = await this.referenceManager.loadSingleAyahReference(
+        model,
+        opts.surah,
+        opts.ayah,
+        opts.verses,
+      );
+      const initialEntries: CachedAyahReference[] = [];
+      if (primaryRef) initialEntries.push(primaryRef);
+
+      const maxAyah =
+        opts.verses && opts.verses.length > 0 ? opts.verses[opts.verses.length - 1].ayah : opts.ayah;
+      for (let a = opts.ayah + 1; a <= Math.min(maxAyah, opts.ayah + 9); a++) {
+        const cached = this.referenceManager.getCached(opts.surah, a);
+        if (cached) initialEntries.push(cached);
+      }
+
+      if (this.modelManager.isCancelledBeforeOpen()) {
+        this.modelManager.releaseMic();
+        this.listening = false;
+        this.activeSource = null;
+        this.emit();
+        return null;
+      }
+
+      const applyEntriesToTimeline = (entries: CachedAyahReference[]) => {
+        for (const e of entries) {
+          this.displayCountByAyah.set(e.ayah, e.displayWordCount);
+          this.refCountByAyah.set(e.ayah, e.refWords.length);
+        }
+        return buildPhonemeTimeline(
+          entries
+            .slice()
+            .sort((a, b) => a.ayah - b.ayah)
+            .map((e) => ({
+              ayah: e.ayah,
+              words: e.refWords,
+              crossAyah: e.crossAyah,
+            })),
+        );
+      };
+
+      this.displayCountByAyah.clear();
+      this.refCountByAyah.clear();
+      this.timeline = applyEntriesToTimeline(initialEntries);
+
+      const initAlign = createInitialAlignState(this.timeline, opts.ayah, startWord);
+      this.alignState = initAlign;
+      this.lastActivityAtMs = Date.now();
+      this.lastTokenSignature = '';
+      this.tracking = this.toDisplayTrackingSnapshot(initAlign);
+      this.emit();
+
+      void this.referenceManager
+        .loadAyahReferencesForRange(model, opts.surah, opts.ayah, opts.verses)
+        .then((fullEntries) => {
+          if (this.modelManager.isCancelledBeforeOpen() || fullEntries.length === 0) return;
+          const expanded = fullEntries.filter((e) => e.ayah >= opts.ayah);
+          if (expanded.length > initialEntries.length) {
+            this.timeline = applyEntriesToTimeline(expanded);
+          }
+        });
+
+      this.listening = true;
+      this.activeSource = opts.from ? 'clip' : 'mic';
+      this.emit();
+
+      const session = await this.modelManager.startSession({
+        model,
+        mic,
+        from: opts.from,
+      });
+      this.modelManager.bindActiveSession(session);
+
+      if (this.modelManager.isCancelledBeforeOpen()) {
+        await this.modelManager.cancelTake();
+        this.listening = false;
+        this.activeSource = null;
+        this.emit();
+        return null;
+      }
+
+      const contextNameUsed = this.modelManager.selectedContext ?? model.defaultContext;
+      const micPumpPromise = mic
+        ? this.modelManager.pumpMicrophone(mic, session)
+        : Promise.resolve();
+
+      let latestText = '';
+      for await (const chunk of session.chunks) {
+        if (opts.from) {
+          this.modelManager.updateSimulatedEnergy(Boolean(chunk.speech));
+        }
+        if (this.modelManager.isVerseAudioPlaying && !opts.from) {
+          // Software mute gate skips emitting transient chunks while ayah playback runs
+          continue;
+        }
+        latestText = chunk.decoded.text;
+        const sig = `${chunk.decoded.settled}:${chunk.decoded.tokens.length}:${latestText.length}`;
+        if (sig !== this.lastTokenSignature) {
+          this.lastTokenSignature = sig;
+          this.lastActivityAtMs = Date.now();
+        }
+        this.heardText = latestText;
+        this.settledTokens = chunk.decoded.tokens.slice(0, chunk.decoded.settled);
+        this.pendingTokens = chunk.decoded.tokens.slice(chunk.decoded.settled);
+        this.isFinal = chunk.decoded.isFinal;
+
+        if (this.timeline && this.alignState && this.timeline.words.length > 0) {
+          const nextAlign = alignStreamingTake(
+            this.timeline,
+            this.alignState,
+            chunk.decoded.tokens,
+            chunk.decoded.settled,
+            { isFinal: chunk.decoded.isFinal },
+          );
+          this.alignState = nextAlign;
+          this.tracking = this.toDisplayTrackingSnapshot(nextAlign);
+        }
+        this.emit();
+      }
+
+      this.modelManager.releaseMic();
+      await micPumpPromise;
+
+      const wholeHeads = (await this.modelManager.finishActiveSession()) as TajweedHeads | null;
+      this.listening = false;
+      this.activeSource = null;
+      this.emit();
+
+      if (!wholeHeads) {
+        return { text: latestText, diagnosis: this.diagnosis };
+      }
+
+      const finalAlign = this.alignState;
+      this.lastTakeRaw = {
+        model,
+        heads: wholeHeads,
+        surah: opts.surah,
+        startAyah: opts.ayah,
+        startWordIndex: startWord,
+        visitedAyahs: finalAlign?.visitedAyahs ?? [opts.ayah],
+        ayahSpansMs: finalAlign?.ayahSpansMs ?? {},
+        finalAlign,
+        contextNameUsed,
+        finalText: latestText,
+        clipName: opts.from ? opts.from.name : null,
+        verses: opts.verses,
+      };
+
+      const evalResult = await this.evaluateWholeTake({
+        ...this.lastTakeRaw,
+        activePreset: this.preset,
+        includeUnverified: this.optInUnverified,
+        includeExpTajweed: this.includeExperimentalTajweed,
+      });
+
+      try {
+        if (evalResult.outcome) {
+          session.reportRecited(opts.surah, evalResult.fromAyah, evalResult.toAyah, {
+            outcome: evalResult.outcome,
+            perAyah: evalResult.perAyah,
+          });
+        }
+      } catch {
+        // non-fatal reporting error
+      }
+
+      const diag = await this.refreshDiagnosis();
+      return { text: latestText, diagnosis: diag };
+    } catch (err) {
+      const formatted = formatSdkErrorAr(err);
+      this.error = formatted;
+      this.listening = false;
+      this.activeSource = null;
+      this.modelManager.releaseMic();
+      await this.modelManager.cancelTake();
+      this.emit();
+      return null;
+    }
+  }
+
+  startMic(
+    surah: number,
+    ayah: number,
+    verses?: EngineVerseLike[],
+    startWordIndex?: number,
+  ) {
+    return this.runTake({ surah, ayah, verses, startWordIndex });
+  }
+
+  playSampleClip(
+    surah: number,
+    ayah: number,
+    clip?: TajweedClip,
+    verses?: EngineVerseLike[],
+    startWordIndex?: number,
+  ) {
+    const target = clip ?? this.sampleClips[0];
+    if (!target) return Promise.resolve(null);
+    return this.runTake({ surah, ayah, verses, startWordIndex, from: target });
+  }
+
+  async stop(): Promise<void> {
+    this.modelManager.markCancelBeforeOpen();
+    this.modelManager.releaseMic();
+    try {
+      await this.modelManager.finishActiveSession();
+    } catch {
+      // finish resolves stream cleanly or already ended
+    }
+  }
+
+  async cancel(): Promise<void> {
+    this.modelManager.markCancelBeforeOpen();
+    await this.modelManager.cancelTake();
+    this.listening = false;
+    this.activeSource = null;
+    this.emit();
   }
 }
 

@@ -1,9 +1,9 @@
 /**
- * Documented Quran Lab TajweedFormer feedback engine.
+ * evaluation/feedbackEngine.ts — Documented Quran Lab TajweedFormer feedback engine.
  * Exact double-precision implementation of https://sdk.quranlab.ai/docs/engine
  *
- * Notice: This engine runs locally on the learner's device on whole-take heads
- * returned by session.finish(), using the signed model.calibration thresholds.
+ * Runs locally on the learner's device on whole-take heads returned by
+ * `session.finish()`, using the signed `model.calibration` thresholds.
  * Never compares decoded text/tokens against the ayah directly.
  */
 
@@ -28,7 +28,7 @@ import type {
   SiteResult,
   WordPreset,
   WordResult,
-} from './types';
+} from '../core/types';
 
 const NEG_INF = -Infinity;
 const BLANK_ID = 0;
@@ -159,23 +159,12 @@ export function ctcForward(head: HeadTensor, seq: number[]): number {
 interface CTCContext {
   head: HeadTensor;
   seq: number[];
-  /**
-   * Forward matrix alpha[t * S + s] = log P(seq_states[0..s], ending at state s at frame t).
-   * S = 2*L + 1.
-   */
   alpha: Float64Array;
-  /**
-   * Backward matrix beta[t * S + s] = log P(future frames t+1..T-1 | at state s at frame t).
-   */
   beta: Float64Array;
   ll: number;
   S: number;
 }
 
-/**
- * Precompute forward (alpha) and backward (beta) tables for path P on head H
- * so window alternatives execute in O(T * W) exactly with zero approximation.
- */
 function buildCTCContext(head: HeadTensor, seq: number[]): CTCContext {
   const T = head.frames;
   const C = head.classes;
@@ -187,7 +176,6 @@ function buildCTCContext(head: HeadTensor, seq: number[]): CTCContext {
   const beta = new Float64Array(T * S).fill(NEG_INF);
 
   if (T > 0) {
-    // Forward pass
     alpha[0] = vals[BLANK_ID];
     if (L > 0) alpha[1] = vals[seq[0]];
 
@@ -215,7 +203,6 @@ function buildCTCContext(head: HeadTensor, seq: number[]): CTCContext {
       }
     }
 
-    // Backward pass
     const lastRow = (T - 1) * S;
     beta[lastRow + S - 1] = 0;
     if (L > 0) beta[lastRow + S - 2] = 0;
@@ -259,10 +246,6 @@ function buildCTCContext(head: HeadTensor, seq: number[]): CTCContext {
   return { head, seq, alpha, beta, ll, S };
 }
 
-/**
- * Exact window-replacement CTC forward log-likelihood using precomputed alpha/beta.
- * Replaces P[start .. start+origLen) with `alt`.
- */
 function ctcWindowLL(
   ctx: CTCContext,
   start: number,
@@ -276,16 +259,16 @@ function ctcWindowLL(
   const L = seq.length;
   const end = start + origLen;
 
-  // For very small sequences or empty windows replacing full sequence, exact forward
   if (start === 0 && end === L) {
     return ctcForward(head, alt);
   }
 
-  // Exact split using prefix blank state `2*start` and suffix blank state `2*end`.
-  // We run the alternative strictly over the sub-states from the left boundary state
-  // (state index 0 = prefix blank 2*start, up to state index 2*M = suffix blank 2*end),
-  // seamlessly allowing skip transitions across the window boundaries when tokens differ!
   const M = alt.length;
+  if (M === 0) {
+    const fullSeq = [...seq.slice(0, start), ...seq.slice(end)];
+    return ctcForward(head, fullSeq);
+  }
+
   const leftTok = start > 0 ? seq[start - 1] : -1;
   const rightTok = end < L ? seq[end] : -1;
   const leftUnitState = 2 * start - 1;
@@ -293,106 +276,17 @@ function ctcWindowLL(
   const rightBlankState = 2 * end;
   const rightUnitState = 2 * end + 1;
 
-  // Sub-DP over states: [0..2*M] where 0 is leftBlank, odd 2*k+1 is alt[k], 2*M is rightBlank
-  const W = 2 * M + 1;
-  let prev = new Float64Array(W).fill(NEG_INF);
-  let curr = new Float64Array(W).fill(NEG_INF);
-
-  // Also track entry directly into rightUnitState at frame t if M === 0 (full deletion)
-  let total = NEG_INF;
-
-  // At t = 0: initialize from start of sequence if start === 0
-  if (start === 0) {
-    prev[0] = vals[BLANK_ID];
-    if (M > 0) prev[1] = vals[alt[0]];
-    if (M === 0 && end < L) {
-      // Transition straight to rightUnitState at t = 0
-      total = logAddExp(total, vals[rightTok] + beta[rightUnitState]);
-    }
-  } else {
-    // At t = 0, prefix leftBlank or leftUnit already hold alpha[0, ...]
-    prev[0] = alpha[leftBlankState];
-  }
-
-  // If M === 0, window completely deleted -> check exit into rightBlankState & rightUnitState
-  if (M === 0) {
-    const canDirectSkip = start > 0 && end < L && leftTok !== rightTok;
-    for (let t = 1; t < T; t++) {
-      const base = t * C;
-      const prow = (t - 1) * S;
-      const row = t * S;
-      const pLB = alpha[prow + leftBlankState];
-      const pLU = start > 0 ? alpha[prow + leftUnitState] : NEG_INF;
-      const blkEmit = vals[base + BLANK_ID];
-      const rbVal =
-        start === 0
-          ? prev[0] + blkEmit
-          : logAddExp(pLB, pLU) + blkEmit;
-      prev[0] = rbVal;
-      // Exit paths from left boundary into rightUnit at frame t:
-      // 1) from leftBlank(t-1) -> rightUnit(t)
-      // 2) from leftUnit(t-1) -> rightUnit(t) if leftTok !== rightTok
-      //    (note: if leftTok === rightTok, blank MUST intervene so rightUnit is NOT entered directly from leftUnit)
-      if (end < L) {
-        const fromPrefix = canDirectSkip ? logAddExp(pLB, pLU) : pLB;
-        if (start > 0) {
-          total = logAddExp(total, fromPrefix + vals[base + rightTok] + beta[row + rightUnitState]);
-        } else {
-          // start === 0: only leftBlank precedes rightUnit (no leftUnit exists)
-          total = logAddExp(total, pLB + vals[base + rightTok] + beta[row + rightUnitState]);
-        }
-      }
-      // Also account for staying inside leftBlank -> rightBlank -> ... at t = T-1
-      if (t === T - 1 && end === L) {
-        total = logAddExp(total, rbVal);
-      }
-    }
-    // Wait: at frame T-1 when end < L, we may have exited into rightBlank at ANY frame t, wait:
-    // Better to unify exit-at-rightBlank cleanly using a backward contribution on every frame:
-    // Actually if end < L we want sum over paths entering rightUnit or staying in rightBlank without double counting!
-    // Simple exact formulation: build a tiny concatenated sub-sequence? No, we can track exact rightBlank state!
-    const fullSeq = [...seq.slice(0, start), ...seq.slice(end)];
-    return ctcForward(head, fullSeq);
-  }
-
-  // General case M >= 1: run exact forward over states [0 .. 2*M] where state 2*M IS rightBlank!
-  // NO double-counting because state 0..2*M-1 only cover [leftBlank .. last alt unit] and rightBlank / rightUnit
-  // are folded into exact suffix `beta` using a clean transition once!
-  // Wait: to keep the implementation 100% mathematically airtight and fast,
-  // we propagate states [leftUnit(external), 0=leftBlank, 1=alt[0], ..., 2*M-1=alt[M-1], 2*M=rightBlank]
-  // where `alpha` supplies leftBlank(t) & leftUnit(t), and `rb` tracks rightBlank(t) directly,
-  // summing exit transitions into `rightUnit(t)` using `beta[t, rightUnit]`, and at t=T-1 adding
-  // `rb(T-1)` (if end===L) or `alt[M-1](T-1)` (if end===L).
-  // Wait: for `rightBlank` we MUST sum into `beta` without double counting staying in `rightBlank`!
-  // That means when we enter `rightBlank` at frame `t`, we MUST count ONLY transitions from `alt[M-1]` at `t-1`
-  // into `rightBlank` at `t` multiplied by `beta[t, rightBlank]`!
-  // Wait — that's exact! Let's verify:
-  // Every valid full CTC path splits uniquely at the FIRST frame `t` where it enters the suffix (`rightBlank` OR `rightUnit`).
-  // - If it enters `rightBlank` at frame `t` (coming from `alt[M-1]` at frame `t-1`), its remaining probability is `beta[t, rightBlank]`.
-  // - If it enters `rightUnit` at frame `t` (coming from `alt[M-1]` at frame `t-1` with `alt[M-1] !== rightTok`, OR from `alt[M-1]`? No, `2*M-1` -> `rightUnit` is a direct skip iff `alt[M-1] !== rightTok`), its remaining probability is `beta[t, rightUnit]`.
-  // - Can a path stay in `leftBlank` at frame `t-1` and jump straight to `alt[0]` at frame `t`? YES!
-  // - Can a path be in `leftUnit` at frame `t-1` and jump straight to `alt[0]` at frame `t`? YES iff `leftTok !== alt[0]`!
-  // - Note: Every path through `alt` must visit `alt[0]` at least once, and leave `alt[M-1]` at some unique last frame `t-1` to enter either `rightBlank` or `rightUnit` at frame `t` (or stay in `alt[M-1]` until `T-1` if `end === L`).
-  // BOOM! That decomposition is 100% EXACT — zero approximation, zero double counting, O(T * M)!
-
-  // States 0..2*M-2 are:
-  //   state 0 = alt[0]
-  //   state 1 = blank between alt[0] and alt[1]
-  //   ...
-  //   state 2*M-2 = alt[M-1]
-  // (Notice NO internal leftBlank or rightBlank states needed!)
   const U = 2 * M - 1;
-  prev = new Float64Array(U).fill(NEG_INF);
-  curr = new Float64Array(U).fill(NEG_INF);
+  let prev = new Float64Array(U).fill(NEG_INF);
+  let curr = new Float64Array(U).fill(NEG_INF);
+  let total = NEG_INF;
 
   if (start === 0) {
     prev[0] = vals[alt[0]];
   } else {
-    // At t = 0, alt[0] can only start the whole sequence if start === 0 (already handled).
     prev[0] = NEG_INF;
   }
 
-  // If M === 1 and end === L and T === 1
   if (T === 1) {
     if (start === 0 && end === L) return prev[U - 1];
     return NEG_INF;
@@ -406,10 +300,8 @@ function ctcWindowLL(
     const prow = (t - 1) * S;
     const row = t * S;
 
-    // 1. Update state 0 (alt[0])
     const emit0 = vals[base + alt[0]];
     if (start === 0) {
-      // Can come from staying in alt[0], OR from initial blank 0 at t-1!
       curr[0] = logAddExp(prev[0], alpha[prow + 0]) + emit0;
     } else {
       const fromLB = alpha[prow + leftBlankState];
@@ -417,10 +309,8 @@ function ctcWindowLL(
       curr[0] = logAddExp3(prev[0], fromLB, fromLU) + emit0;
     }
 
-    // 2. Update internal states 1..U-1
     for (let u = 1; u < U; u++) {
       if ((u & 1) === 1) {
-        // blank after alt[(u-1)/2]
         curr[u] = logAddExp(prev[u], prev[u - 1]) + vals[base + BLANK_ID];
       } else {
         const k = u >> 1;
@@ -434,28 +324,17 @@ function ctcWindowLL(
       }
     }
 
-    // 3. Unique exit from alt[M-1] at frame t-1 into suffix at frame t
     const lastPrev = prev[U - 1];
     if (lastPrev !== NEG_INF) {
-      if (end === L) {
-        // Enter final blank at frame t (remaining path stays in final blank = beta[t, rightBlankState])
+      total = logAddExp(
+        total,
+        lastPrev + vals[base + BLANK_ID] + beta[row + rightBlankState],
+      );
+      if (end < L && canExitToRightUnit) {
         total = logAddExp(
           total,
-          lastPrev + vals[base + BLANK_ID] + beta[row + rightBlankState],
+          lastPrev + vals[base + rightTok] + beta[row + rightUnitState],
         );
-      } else {
-        // Enter rightBlank at frame t
-        total = logAddExp(
-          total,
-          lastPrev + vals[base + BLANK_ID] + beta[row + rightBlankState],
-        );
-        // Enter rightUnit at frame t directly (skipping rightBlank)
-        if (canExitToRightUnit) {
-          total = logAddExp(
-            total,
-            lastPrev + vals[base + rightTok] + beta[row + rightUnitState],
-          );
-        }
       }
     }
 
@@ -464,7 +343,6 @@ function ctcWindowLL(
     curr = tmp;
   }
 
-  // If end === L, paths that END inside alt[M-1] at frame T-1
   if (end === L) {
     total = logAddExp(total, prev[U - 1]);
   }
@@ -472,9 +350,6 @@ function ctcWindowLL(
   return total;
 }
 
-/**
- * Determine site class for an edit inside a window.
- */
 function classifyEdit(
   kind: 'sub' | 'del' | 'ins',
   orig: number,
@@ -482,7 +357,6 @@ function classifyEdit(
 ): SiteClass {
   if (kind === 'ins') return 'vowel_ins';
   if (kind === 'del') return isVowel(orig) ? 'vowel_del' : 'cons_del';
-  // substitution
   if (isVowel(orig) && next !== undefined && isVowel(next)) {
     const isOrigShort = isShortVowel(orig);
     const isNextShort = isShortVowel(next);
@@ -502,15 +376,14 @@ interface CandidateAlt {
 function generateAlternatives(
   window: number[],
   dropEmptying: boolean,
-  tokenName?: (id: number) => string,
+  tokenName?: (id: number) => string | undefined | null,
 ): CandidateAlt[] {
-  const nameOf = (id: number) => (tokenName ? tokenName(id) : String(id));
+  const nameOf = (id: number) => tokenName?.(id) ?? String(id);
   const out: CandidateAlt[] = [];
   const W = window.length;
 
   for (let p = 0; p < W; p++) {
     const orig = window[p];
-    // 1. Substitutions
     if (orig >= CONS_MIN && orig <= IKHFA_NASAL) {
       for (let sub = CONS_MIN; sub <= IKHFA_NASAL; sub++) {
         if (sub === orig) continue;
@@ -527,13 +400,11 @@ function generateAlternatives(
       }
     }
 
-    // 2. Deletion
     if (!(dropEmptying && W === 1)) {
       const alt = window.slice(0, p).concat(window.slice(p + 1));
       out.push({ alt, cls: classifyEdit('del', orig), label: `del${p}` });
     }
 
-    // 3. Vowel insertion after a consonant or ikhfa nasal with no vowel after it inside the window
     if (
       orig >= CONS_MIN &&
       orig <= IKHFA_NASAL &&
@@ -551,8 +422,6 @@ function generateAlternatives(
 
 /**
  * Step 10: Viterbi alignment on timing_log_probs (20 ms frames).
- * States: blank, word 0 units, blank, word 1 units, ..., blank.
- * Tie-break: stay > move (+1) > jump (+2), end prefers last blank.
  */
 export function viterbiSpans(
   timingHead: HeadTensor,
@@ -564,7 +433,6 @@ export function viterbiSpans(
   const vals = timingHead.values;
   const L = path.length;
 
-  // Build state list: [0 (blank), u0, u1, ..., 0 (blank), next word units, ..., 0 (blank)]
   const states: number[] = [BLANK_ID];
   const unitToState = new Int32Array(L);
   for (let i = 0; i < L; i++) {
@@ -584,7 +452,6 @@ export function viterbiSpans(
   const dpCurr = new Float64Array(S).fill(NEG_INF);
   const back = new Int32Array(T * S);
 
-  // Frame 0: starts in first blank (0) or first unit (1)
   dpPrev[0] = vals[BLANK_ID];
   if (S > 1) dpPrev[1] = vals[states[1]];
 
@@ -593,17 +460,14 @@ export function viterbiSpans(
     const bRow = t * S;
     for (let s = 0; s < S; s++) {
       const emit = vals[base + states[s]];
-      // Stay (highest priority on tie)
       let bestScore = dpPrev[s];
       let bestPrev = s;
 
-      // Move from s - 1
       if (s >= 1 && dpPrev[s - 1] > bestScore) {
         bestScore = dpPrev[s - 1];
         bestPrev = s - 1;
       }
 
-      // Jump over a blank to a unit: only valid when current state s is NOT blank and s - 1 IS blank
       if (s >= 2 && !isBlank[s] && isBlank[s - 1] && dpPrev[s - 2] > bestScore) {
         bestScore = dpPrev[s - 2];
         bestPrev = s - 2;
@@ -615,13 +479,11 @@ export function viterbiSpans(
     dpPrev.set(dpCurr);
   }
 
-  // End in last blank (S-1) or last unit (S-2); last blank wins on tie
   let curState = S - 1;
   if (S >= 2 && dpPrev[S - 2] > dpPrev[S - 1]) {
     curState = S - 2;
   }
 
-  // Backtrack
   const chosen = new Int32Array(T);
   chosen[T - 1] = curState;
   for (let t = T - 1; t >= 1; t--) {
@@ -629,7 +491,6 @@ export function viterbiSpans(
     chosen[t - 1] = curState;
   }
 
-  // Extract spans [unitIdx, firstFrame, endFrameExclusive]
   const firstFrame = new Int32Array(S).fill(-1);
   const lastFrame = new Int32Array(S).fill(-1);
   for (let t = 0; t < T; t++) {
@@ -668,19 +529,18 @@ export function evaluateTake(
   input: EngineInput,
   options: EngineOptions = {},
 ): EngineResult {
-  const ctx: CalibrationContext = calibration.contexts[contextName];
+  const ctx: CalibrationContext | undefined = calibration.contexts[contextName];
   if (!ctx) {
     throw new Error(`Calibration context "${contextName}" not found`);
   }
 
-  const optIn = new Set(options.optIn ?? []);
+  const optIn = new Set<string>(options.optIn ?? []);
   const sitePresets = options.sitePresets ?? DEFAULT_SITE_PRESETS;
   const maddPresets = options.maddPresets ?? DEFAULT_MADD_PRESETS;
   const wordPresets = options.wordPresets ?? DEFAULT_WORD_PRESETS;
   const classOrder = calibration.classes as SiteClass[];
   const [clipLo, clipHi] = ctx.fusion.clip ?? [-30, 30];
 
-  // Step 1: Remove word bars (id 1) to build P and pathWord
   const path: number[] = [];
   const pathWord: number[] = [];
   for (let k = 0; k < input.units.length; k++) {
@@ -689,7 +549,6 @@ export function evaluateTake(
     pathWord.push(input.words[k]);
   }
 
-  // Step 2: Prepare A and B heads
   const headA: HeadTensor = {
     frames: heads.log_probs.frames,
     classes: heads.log_probs.classes,
@@ -697,7 +556,6 @@ export function evaluateTake(
   };
   const headB = prepareInter1(heads.inter1_log_probs);
 
-  // Step 3: Build exact forward/backward contexts once per head
   const ctxA = buildCTCContext(headA, path);
   const ctxB = buildCTCContext(headB, path);
 
@@ -728,7 +586,6 @@ export function evaluateTake(
     };
   };
 
-  // Steps 4–9: Sites
   const sites: SiteResult[] = [];
   const mustFlag: Record<string, [number, SiteClass][]> = {};
   for (const preset of sitePresets) mustFlag[preset] = [];
@@ -787,10 +644,8 @@ export function evaluateTake(
     });
   }
 
-  // Step 10: Viterbi spans on timing_log_probs
   const spans = viterbiSpans(heads.timing_log_probs, path, pathWord);
 
-  // Step 11: Lengthening (madd)
   const shortVowelLens: number[] = [];
   for (let i = 0; i < path.length; i++) {
     if (isShortVowel(path[i])) {
@@ -804,7 +659,6 @@ export function evaluateTake(
   const entryByUnit = new Map<number, LengtheningEntry>();
   for (const e of input.lengthening) entryByUnit.set(e.unit, e);
 
-  // Check last word aared-at-stop rule: long vowel followed by exactly one consonant at the end of P
   const aaredCandidates = new Set<number>();
   if (path.length >= 2) {
     const lastIdx = path.length - 1;
@@ -871,7 +725,6 @@ export function evaluateTake(
     });
   }
 
-  // Step 12: Qalqalah
   const qalqalah: QalqalahResult[] = [];
   const qHead = heads.attr_qalqalah;
   const showQal = canShowCheck(ctx.qalqalah.status, 'qalqalah', optIn);
@@ -903,7 +756,6 @@ export function evaluateTake(
     qalqalah.push({ i, p_burst: pBurst, flagged });
   }
 
-  // Step 13: Gemination (shadda)
   const gemination: GeminationResult[] = [];
   const gHead = heads.gem;
   const showGem = canShowCheck(ctx.gemination.status, 'gemination', optIn);
@@ -928,7 +780,6 @@ export function evaluateTake(
     gemination.push({ i, p_held: pHeld, flagged });
   }
 
-  // Step 14: Optional per-word readout
   let words: WordResult[] | undefined;
   if (ctx.word) {
     const showWord = canShowCheck(ctx.word.status, 'word', optIn);

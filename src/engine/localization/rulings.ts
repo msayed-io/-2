@@ -64,16 +64,17 @@ function parseJsonl<T>(text: string): T[] {
   return rows;
 }
 
-export async function loadRulingsData(): Promise<{
+export async function loadRulingsData(baseUrl = '/data/quranlab'): Promise<{
   rulings: RulingRecord[];
   citations: CitationRecord[];
 }> {
   if (cachedRulings && cachedCitations) {
     return { rulings: cachedRulings, citations: cachedCitations };
   }
+  const cleanBase = baseUrl.replace(/\/+$/, '');
   const [rRes, cRes] = await Promise.all([
-    fetch('/data/quranlab/rulings.jsonl'),
-    fetch('/data/quranlab/rule_citations.jsonl'),
+    fetch(`${cleanBase}/rulings.jsonl`),
+    fetch(`${cleanBase}/rule_citations.jsonl`),
   ]);
   if (!rRes.ok || !cRes.ok) {
     throw new Error('تعذر تحميل ملفات مراجع أحكام التجويد.');
@@ -84,11 +85,6 @@ export async function loadRulingsData(): Promise<{
   return { rulings: cachedRulings, citations: cachedCitations };
 }
 
-/**
- * Returns the ruling name and first verified citation row strictly obeying ref/engine.md:
- * only rows with status quoted, bayt, on_cited_page, or located may show;
- * excerpt is omitted whenever `remark` is present.
- */
 export function resolveVerifiedCitation(
   ruleId: string,
   rulings: RulingRecord[],

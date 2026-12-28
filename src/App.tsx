@@ -27,17 +27,15 @@ import {
 import {
   buildHifdhSummary,
   findNextHiddenWordKey,
-  PAUSE_PROMPT_MS,
-  shouldShowPausePrompt,
-  type HifdhSessionSummary,
-} from './engine/hifdh';
-import {
   formatAyahCountAr,
+  PAUSE_PROMPT_MS,
   PRESET_LABELS_AR,
+  shouldShowPausePrompt,
   toArabicIndic,
-} from './engine/labelsAr';
-import type { StreamingContextMode } from './engine/sessionConfig';
-import type { SitePreset } from './engine/types';
+  type HifdhSessionSummary,
+  type SitePreset,
+  type StreamingContextMode,
+} from './engine';
 import { useQcfFont, useQcfPackManager } from './hooks/useQcfFont';
 import { useTajweedSession } from './hooks/useTajweedSession';
 import { MushafLayoutService } from './services/MushafLayoutService';
@@ -92,6 +90,11 @@ export default function App() {
     setReciterIdState(next);
     saveStoredReciterId(next);
   };
+
+  // Natlu-style software mute: suppress acoustic mic feed automatically during verse playback
+  useEffect(() => {
+    sdk.setVerseAudioPlaying(Boolean(ayahAudio.playingAyahKey));
+  }, [ayahAudio.playingAyahKey, sdk.setVerseAudioPlaying]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -308,7 +311,7 @@ export default function App() {
     setExplicitPage(null);
     setSelectedSurah(id);
     setSelectedAyah(1);
-    sdk.setManualCursor(1, 0);
+    sdk.setManualCursor(1, 0, id);
     setActiveSheet('none');
   };
 
@@ -345,7 +348,7 @@ export default function App() {
     setSelectedSurah(targetSurah);
     setSelectedAyah(approxAyah);
     setExplicitPage(clamped);
-    sdk.setManualCursor(approxAyah, 0);
+    sdk.setManualCursor(approxAyah, 0, targetSurah);
     setActiveSheet('none');
   };
 
@@ -356,7 +359,7 @@ export default function App() {
     setHiddenAnchorAyahs(new Set());
     setSelectedSurah(surah);
     setSelectedAyah(ayah);
-    sdk.setManualCursor(ayah, wordIndex);
+    sdk.setManualCursor(ayah, wordIndex, surah);
   };
 
   const handleSelectAyah = (ayah: number) => {
@@ -497,6 +500,7 @@ export default function App() {
           listening={sdk.listening}
           tracking={sdk.tracking}
           wordFeedbackByKey={sdk.wordFeedbackState.byWordKey}
+          masterySummary={sdk.masterySummary}
           hifdhMode={hifdhMode}
           revealedKeys={revealedKeys}
           hintedKeys={hintedKeys}
@@ -516,18 +520,17 @@ export default function App() {
           onSelectAyah={handleSelectAyah}
           onSelectPage={handleSelectPage}
           onSelectSurahAyah={handleSelectSurahAyah}
-          onSelectManualWord={(ayah, wordIndex) => sdk.setManualCursor(ayah, wordIndex)}
+          onSelectManualWord={(ayah, wordIndex) => sdk.setManualCursor(ayah, wordIndex, selectedSurah)}
           onPeekWord={handlePeekWord}
           onToggleAnchorHidden={handleToggleAnchorHidden}
           onSkipToNextAyah={(nextAyah) => {
             sdk.clearFeedback();
             setExplicitPage(null);
             setSelectedAyah(nextAyah);
-            sdk.setManualCursor(nextAyah, 0);
+            sdk.setManualCursor(nextAyah, 0, selectedSurah);
           }}
           onRetryFromWord={(ayah, wordIndex) => {
             ayahAudio.stop();
-            sdk.clearFeedback();
             setExplicitPage(null);
             setSelectedAyah(ayah);
             void sdk.startMic(selectedSurah, ayah, verses, wordIndex);
@@ -859,6 +862,7 @@ export default function App() {
               originCheck={sdk.originCheck}
               modelInfo={sdk.modelInfo}
               selfCheck={sdk.selfCheck}
+              masterySummary={sdk.masterySummary}
               onRefresh={() => void sdk.refreshDiagnosis()}
               selfCheckRunning={selfCheckRunning}
               onRunSelfCheck={() => {

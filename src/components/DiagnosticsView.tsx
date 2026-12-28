@@ -1,6 +1,11 @@
 import { Play, RefreshCw } from 'lucide-react';
-import type { TajweedDiagnosis } from '@quran-lab/tajweedformer';
-import type { OriginCheckResult, SelfCheckReport } from '../hooks/useTajweedSession';
+import {
+  toArabicIndic,
+  type MasterySummary,
+  type OriginCheckResult,
+  type SelfCheckReport,
+  type TajweedDiagnosis,
+} from '../engine';
 
 interface DiagnosticsViewProps {
   diagnosis: TajweedDiagnosis | null;
@@ -17,6 +22,7 @@ interface DiagnosticsViewProps {
     hasConfHead: boolean;
   } | null;
   selfCheck: SelfCheckReport | null;
+  masterySummary?: MasterySummary | null;
   onRefresh: () => void;
   onRunSelfCheck?: () => void;
   selfCheckRunning?: boolean;
@@ -27,6 +33,7 @@ export function DiagnosticsView({
   originCheck,
   modelInfo,
   selfCheck,
+  masterySummary,
   onRefresh,
   onRunSelfCheck,
   selfCheckRunning,
@@ -132,6 +139,28 @@ export function DiagnosticsView({
           )}
         </dl>
       </section>
+
+      {masterySummary && masterySummary.reviewedWords > 0 && (
+        <section className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
+          <h3 className="text-xs font-bold text-[#141413] dark:text-[#F5F2EA]">
+            استمرارية الجلسة ومؤشر الإتقان
+          </h3>
+          <dl className="mt-2 divide-y divide-black/8 text-xs dark:divide-white/10">
+            <Row
+              label="الكلمات المقيّمة في السورة"
+              value={`${toArabicIndic(masterySummary.reviewedWords)} (${toArabicIndic(masterySummary.matchedWords)} متطابقة)`}
+            />
+            <Row
+              label="الآيات المكتملة"
+              value={toArabicIndic(masterySummary.completedAyahs.length)}
+            />
+            <Row
+              label="مواضع المراجعة المتبقية"
+              value={toArabicIndic(masterySummary.weakSpots.length)}
+            />
+          </dl>
+        </section>
+      )}
 
       <section className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
         <h3 className="text-xs font-bold text-[#141413] dark:text-[#F5F2EA]">

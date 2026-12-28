@@ -8,7 +8,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { toArabicIndic } from '../engine/labelsAr';
+import { toArabicIndic } from '../engine';
 import type { QcfPackManagerState } from '../hooks/useQcfFont';
 import { QCF_FONT_PACK_TAG, QCF_FONT_PACK_VERSION, QCF_TOTAL_PAGES } from '../services/QcfFontStorage';
 

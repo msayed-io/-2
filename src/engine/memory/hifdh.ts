@@ -1,11 +1,15 @@
 /**
- * Pure helper utilities for Interactive Hifdh / Memorization Mode.
- * Computes pause prompt visibility and builds concise post-session summary metrics.
+ * memory/hifdh.ts — Pure helper utilities for Interactive Hifdh / Memorization Mode.
  */
 
-import type { AyahVerse } from '../data/quranLoader';
-import { tokenizeUthmaniAyah } from './liveAligner';
-import type { WordFeedbackItem } from './wordFeedback';
+import { tokenizeUthmaniAyah } from '../tracking/liveAligner';
+import type { WordFeedbackItem } from '../core/types';
+
+export interface HifdhVerseLike {
+  ayah: number;
+  key: string;
+  text: string;
+}
 
 export interface HifdhReviewItem {
   wordKey: string;
@@ -41,7 +45,7 @@ export function shouldShowPausePrompt(params: {
 }
 
 export function findNextHiddenWordKey(params: {
-  verses: AyahVerse[];
+  verses: HifdhVerseLike[];
   startAyah: number;
   activeAyah: number;
   activeWordIndex: number;
@@ -77,7 +81,7 @@ export function findNextHiddenWordKey(params: {
 }
 
 export function buildHifdhSummary(params: {
-  verses: AyahVerse[];
+  verses: HifdhVerseLike[];
   visitedAyahs: number[];
   revealedKeys: ReadonlySet<string>;
   hintedKeys: ReadonlySet<string>;

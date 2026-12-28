@@ -14,10 +14,15 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { AyahVerse, ChapterMeta } from '../data/quranLoader';
-import { toArabicIndic } from '../engine/labelsAr';
-import { tokenizeUthmaniAyah, type LiveWordMatchStatus } from '../engine/liveAligner';
-import type { WordFeedbackItem } from '../engine/wordFeedback';
-import type { LiveTrackingSnapshot } from '../hooks/useTajweedSession';
+import {
+  MADD_CLASS_LABELS_AR,
+  toArabicIndic,
+  tokenizeUthmaniAyah,
+  type LiveTrackingSnapshot,
+  type LiveWordMatchStatus,
+  type MasterySummary,
+  type WordFeedbackItem,
+} from '../engine';
 import {
   parseWordLocation,
   splitQcfWordGlyphs,
@@ -49,6 +54,7 @@ interface MushafCapsuleStageProps {
   listening: boolean;
   tracking: LiveTrackingSnapshot | null;
   wordFeedbackByKey: Record<string, WordFeedbackItem>;
+  masterySummary?: MasterySummary | null;
   hifdhMode: boolean;
   revealedKeys: ReadonlySet<string>;
   hintedKeys: ReadonlySet<string>;
@@ -185,6 +191,7 @@ export function MushafCapsuleStage({
   listening,
   tracking,
   wordFeedbackByKey,
+  masterySummary,
   hifdhMode,
   revealedKeys,
   hintedKeys,
@@ -348,7 +355,7 @@ export function MushafCapsuleStage({
         />
       )}
 
-      {/* Smooth Floating Word-Tracking Capsule */}
+      {/* Smooth Floating Word-Tracking Capsule (velocity calibrated to live speech pace) */}
       {capsuleRect && (
         <div
           data-testid="ayah-glass-capsule"
@@ -359,6 +366,7 @@ export function MushafCapsuleStage({
             width: `${capsuleRect.w}px`,
             height: `${capsuleRect.h}px`,
             transform: `translate3d(${capsuleRect.x}px, ${capsuleRect.y}px, 0)`,
+            transitionDuration: `${tracking?.estimatedTransitionMs ?? 115}ms`,
             opacity: listening || tracking ? 1 : 0.65,
           }}
         >
@@ -858,6 +866,32 @@ export function MushafCapsuleStage({
         </p>
       </div>
 
+      {/* Compact Weak-Spot Remediation Queue Pill (only shown idle with pending spots) */}
+      {!listening && !activePopoverKey && masterySummary && masterySummary.weakSpots.length > 0 && (
+        <div className="pointer-events-none fixed inset-x-4 bottom-24 z-20 flex justify-center">
+          <button
+            type="button"
+            data-testid="weak-spots-queue-pill"
+            onClick={() => {
+              const first = masterySummary.weakSpots[0];
+              if (!first) return;
+              onSelectAyah(first.ayah);
+              setActivePopoverKey(first.wordKey);
+              const el = wordRefs.current.get(first.wordKey);
+              if (el) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+              }
+            }}
+            className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-[#F59E0B]/35 bg-[#FAF7F2]/95 px-4 py-1.5 text-xs font-semibold text-[#92400E] shadow-lg backdrop-blur-md transition-transform hover:scale-[1.02] dark:border-[#FBBF24]/30 dark:bg-[#141416]/95 dark:text-[#FCD34D]"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              مواضع المراجعة ({toArabicIndic(masterySummary.weakSpots.length)})
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Clickable Educational Feedback Popover (anchored cleanly above the bottom capsule) */}
       {(activeFeedbackItem || liveStatusOfPopover) && activePopoverKey && (
         <div
@@ -878,6 +912,19 @@ export function MushafCapsuleStage({
             const hasUnverifiedNotes = Boolean(
               activeFeedbackItem?.notes.some((n) => n.unverified),
             );
+            const insight = activeFeedbackItem?.acousticInsight;
+            const weakSpots = masterySummary?.weakSpots ?? [];
+            const curWeakIdx = weakSpots.findIndex((ws) => ws.wordKey === activePopoverKey);
+            const stepToWeakSpot = (idx: number) => {
+              const target = weakSpots[idx];
+              if (!target) return;
+              onSelectAyah(target.ayah);
+              setActivePopoverKey(target.wordKey);
+              const el = wordRefs.current.get(target.wordKey);
+              if (el) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+              }
+            };
 
             return (
               <>
@@ -900,14 +947,39 @@ export function MushafCapsuleStage({
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setActivePopoverKey(null)}
-                    aria-label="إغلاق تفاصيل الكلمة"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#6B655B] hover:bg-black/6 dark:text-white/60 dark:hover:bg-white/10"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    {weakSpots.length > 1 && curWeakIdx >= 0 && (
+                      <div className="inline-flex items-center gap-0.5 rounded-full border border-black/10 bg-black/[0.03] px-1.5 py-0.5 text-[10px] text-[#4A463E] dark:border-white/12 dark:bg-white/[0.05] dark:text-white/75">
+                        <button
+                          type="button"
+                          onClick={() => stepToWeakSpot((curWeakIdx - 1 + weakSpots.length) % weakSpots.length)}
+                          aria-label="الموضع السابق للمراجعة"
+                          className="rounded-full p-0.5 hover:bg-black/8 dark:hover:bg-white/12"
+                        >
+                          <ChevronRight className="h-3 w-3" />
+                        </button>
+                        <span className="tabular-nums px-1">
+                          {toArabicIndic(curWeakIdx + 1)}/{toArabicIndic(weakSpots.length)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => stepToWeakSpot((curWeakIdx + 1) % weakSpots.length)}
+                          aria-label="الموضع التالي للمراجعة"
+                          className="rounded-full p-0.5 hover:bg-black/8 dark:hover:bg-white/12"
+                        >
+                          <ChevronLeft className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActivePopoverKey(null)}
+                      aria-label="إغلاق تفاصيل الكلمة"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#6B655B] hover:bg-black/6 dark:text-white/60 dark:hover:bg-white/10"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
 
                 {activeFeedbackItem && activeFeedbackItem.notes.length > 0 ? (
@@ -940,6 +1012,34 @@ export function MushafCapsuleStage({
                   <p className="mt-2 text-xs text-[#4A463E] dark:text-white/70">
                     لم تُسجَّل ملاحظات تجويد أو تشكيل في هذه الكلمة ضمن مستوى الدقة المحدد.
                   </p>
+                )}
+
+                {insight && (insight.durationMs !== null || insight.maddTelemetry.length > 0) && (
+                  <div
+                    data-testid="acoustic-telemetry-row"
+                    className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[#6B655B] dark:text-white/65"
+                  >
+                    {insight.durationMs !== null && (
+                      <span className="tabular-nums rounded-full border border-black/10 bg-black/[0.03] px-2.5 py-0.5 dark:border-white/12 dark:bg-white/[0.05]">
+                        الزمن الصوتي: {toArabicIndic(insight.durationMs)} مللي ثانية
+                      </span>
+                    )}
+                    {insight.totalPhonemes > 0 && (
+                      <span className="tabular-nums rounded-full border border-black/10 bg-black/[0.03] px-2.5 py-0.5 dark:border-white/12 dark:bg-white/[0.05]">
+                        وحدات النطق: {toArabicIndic(insight.alignedPhonemes)}/{toArabicIndic(insight.totalPhonemes)}
+                      </span>
+                    )}
+                    {insight.maddTelemetry.map((mt, mIdx) => (
+                      <span
+                        key={mIdx}
+                        className="tabular-nums rounded-full border border-black/10 bg-black/[0.03] px-2.5 py-0.5 dark:border-white/12 dark:bg-white/[0.05]"
+                      >
+                        {MADD_CLASS_LABELS_AR[mt.maddClass]}:{' '}
+                        {mt.measuredCount !== null ? `${toArabicIndic(mt.measuredCount)} حركات` : '—'}
+                        {mt.ratioToShortVowel !== null ? ` (${mt.ratioToShortVowel}×)` : ''}
+                      </span>
+                    ))}
+                  </div>
                 )}
 
                 {hasUnverifiedNotes && (

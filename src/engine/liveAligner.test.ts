@@ -6,7 +6,7 @@ import {
   createInitialAlignState,
   mapRefWordToDisplayWordIndex,
   tokenizeUthmaniAyah,
-} from './liveAligner';
+} from './index';
 
 function makeTok(id: number, idx: number) {
   return {

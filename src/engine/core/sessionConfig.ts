@@ -1,12 +1,15 @@
 /**
- * Pure session & context selection helpers for @quran-lab/tajweedformer 4.x.
- *
- * Ensures every take runs on the fastest calibrated context available (e.g. c16_l64
- * at 160 ms chunkMs), requests the `conf` head when available for noise filtering,
- * and reads check statuses exclusively from the loaded `model.calibration`.
+ * core/sessionConfig.ts — Pure session, context, and calibration status helpers for SDK 4.x.
  */
 
-import type { CalibrationContext, CalibrationData } from './types';
+import type {
+  CalibrationContext,
+  CalibrationData,
+  EngineReadinessPhase,
+  StreamingContextMode,
+} from './types';
+
+export type { EngineReadinessPhase, StreamingContextMode };
 
 export const CORE_ENGINE_HEADS = [
   'log_probs',
@@ -28,11 +31,6 @@ export interface SelectedContextInfo {
   calibrated: boolean;
 }
 
-/**
- * Selects the lowest-latency context from `availableContexts` (lowest `chunkMs`),
- * strongly preferring contexts that have an exact entry in `calibrationContexts` so
- * post-take evaluation always uses the exact calibration fitted for that context.
- */
 export function selectFastestContext(params: {
   availableContexts: readonly string[];
   defaultContext: string;
@@ -94,15 +92,6 @@ export function selectFastestContext(params: {
   };
 }
 
-export type StreamingContextMode = 'accurate' | 'fast';
-
-/**
- * Selects the best calibrated streaming context for the chosen mode:
- * - 'accurate' (default): prefers `calibrationDefaultContext` (e.g. c16_l128) or
- *   `defaultContext` present in `calibrationContexts`, yielding longer acoustic
- *   left-context for lower false-positive rates on Madd, Qalqalah, and Harakat.
- * - 'fast': delegates to `selectFastestContext` for minimum chunk latency.
- */
 export function selectOptimalContext(params: {
   mode: StreamingContextMode;
   availableContexts: readonly string[];
@@ -179,11 +168,6 @@ function safeChunkMs(fn: (ctx: string) => number, ctx: string): number {
   }
 }
 
-/**
- * Resolves the exact list of heads to request for a session.
- * Always includes the five required engine heads and adds `conf` when declared by the model
- * so streaming tokens carry real 0..1 confidence values.
- */
 export function resolveSessionHeads(
   declaredHeadNames?: readonly string[] | null,
 ): string[] {
@@ -207,10 +191,6 @@ export interface CalibrationStatusSummary {
   word?: string;
 }
 
-/**
- * Reads check statuses strictly from `model.calibration.json` for `contextName`.
- * Returns `null` if calibration or the context entry is missing.
- */
 export function readCalibrationContext(
   calibration: CalibrationData | null | undefined,
   preferredContext: string,
@@ -236,7 +216,9 @@ export function summarizeCalibrationStatuses(
 ): CalibrationStatusSummary {
   const sites: Record<string, string> = {};
   for (const [cls, block] of Object.entries(ctx.sites)) {
-    sites[cls] = block.status;
+    if (block) {
+      sites[cls] = block.status;
+    }
   }
   const summary: CalibrationStatusSummary = {
     sites,
@@ -259,7 +241,7 @@ export function collectOptInChecks(
   const includeExpTajweed = options?.includeExperimentalTajweed ?? true;
   const optIn: string[] = [];
   for (const [cls, block] of Object.entries(ctx.sites)) {
-    if (block?.status === 'unverified' || block?.status === 'experimental') {
+    if (block && (block.status === 'unverified' || block.status === 'experimental')) {
       optIn.push(cls);
     }
   }
@@ -279,8 +261,6 @@ export function collectOptInChecks(
   }
   return optIn;
 }
-
-export type EngineReadinessPhase = 'loading' | 'ready' | 'listening' | 'processing' | 'error';
 
 export function formatReadinessLabelAr(phase: EngineReadinessPhase): string {
   switch (phase) {

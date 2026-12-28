@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { evaluateTake } from './feedbackEngine';
-import type { CalibrationData, EngineHeads, HeadTensor } from './types';
+import { evaluateTake, type CalibrationData, type EngineHeads, type HeadTensor } from './index';
 
 function decodeFloat32Base64(b64: string): Float32Array {
   const buf = Buffer.from(b64, 'base64');

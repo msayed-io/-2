@@ -5,7 +5,7 @@ import {
   findNextHiddenWordKey,
   PAUSE_PROMPT_MS,
   shouldShowPausePrompt,
-} from './hifdh';
+} from './index';
 
 const SAMPLE_VERSES = [
   { ayah: 1, key: '1:1', text: 'بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ' },
