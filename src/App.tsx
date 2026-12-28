@@ -30,6 +30,7 @@ import {
   formatAyahCountAr,
   PAUSE_PROMPT_MS,
   PRESET_LABELS_AR,
+  resolveSafeAutoPageTarget,
   shouldShowPausePrompt,
   toArabicIndic,
   type HifdhSessionSummary,
@@ -81,6 +82,7 @@ export default function App() {
   const [selfCheckRunning, setSelfCheckRunning] = useState<boolean>(false);
 
   const prevListeningRef = useRef<boolean>(false);
+  const pendingPageCursorSyncRef = useRef<number | null>(null);
   const sdk = useTajweedSession();
   const qcfPack = useQcfPackManager();
   const ayahAudio = useAyahAudioPlayer(chapters, reciterId);
@@ -232,22 +234,59 @@ export default function App() {
 
   const qcfFont = useQcfFont(currentMushafPage, qcfPack.uiState === 'ready');
 
-  // Auto-turn Mushaf page when live recitation moves beyond the active page's ayah range
+  // Sync selectedAyah + manual cursor immediately once a turned page's layout resolves
+  useEffect(() => {
+    if (sdk.listening || !qcfFont.pageLayout || !currentChapter) return;
+    const layout = qcfFont.pageLayout;
+    if (layout.page !== currentMushafPage) return;
+
+    const pendingPage = pendingPageCursorSyncRef.current;
+    const hasCurOnPage = MushafLayoutService.hasAyahOnPage(layout, currentChapter.id, selectedAyah);
+    if (pendingPage === currentMushafPage || !hasCurOnPage) {
+      pendingPageCursorSyncRef.current = null;
+      const firstOnPage = MushafLayoutService.getFirstAyahOnPage(layout, currentChapter.id);
+      if (firstOnPage) {
+        if (firstOnPage.surah !== selectedSurah) {
+          setSelectedSurah(firstOnPage.surah);
+        }
+        if (firstOnPage.ayah !== selectedAyah || pendingPage === currentMushafPage) {
+          setSelectedAyah(firstOnPage.ayah);
+          sdk.setManualCursor(firstOnPage.ayah, 0, firstOnPage.surah);
+        }
+      }
+    }
+  }, [
+    currentChapter,
+    currentMushafPage,
+    qcfFont.pageLayout,
+    sdk.listening,
+    sdk.setManualCursor,
+    selectedAyah,
+    selectedSurah,
+  ]);
+
+  // Auto-turn Mushaf page forward only when live recitation advances past current page
   useEffect(() => {
     if (!sdk.listening || !qcfFont.pageLayout || !currentChapter) return;
-    if (MushafLayoutService.hasAyahOnPage(qcfFont.pageLayout, currentChapter.id, activeDisplayAyah)) {
-      return;
-    }
-    const cached = MushafLayoutService.findCachedPageForAyah(currentChapter.id, activeDisplayAyah);
-    if (cached !== null) {
-      setExplicitPage(cached);
-      return;
-    }
-    const [startPage, endPage] = currentChapter.pages;
-    if (currentMushafPage < endPage && activeDisplayAyah > selectedAyah) {
-      setExplicitPage(currentMushafPage + 1);
-    } else if (currentMushafPage > startPage && activeDisplayAyah < selectedAyah) {
-      setExplicitPage(currentMushafPage - 1);
+    const hasAyah = MushafLayoutService.hasAyahOnPage(
+      qcfFont.pageLayout,
+      currentChapter.id,
+      activeDisplayAyah,
+    );
+    const cached = hasAyah
+      ? null
+      : MushafLayoutService.findCachedPageForAyah(currentChapter.id, activeDisplayAyah);
+    const targetPage = resolveSafeAutoPageTarget({
+      listening: sdk.listening,
+      activeAyah: activeDisplayAyah,
+      selectedAyah,
+      currentPage: currentMushafPage,
+      surahPages: currentChapter.pages,
+      hasAyahOnCurrentPage: hasAyah,
+      cachedTargetPage: cached,
+    });
+    if (targetPage !== null) {
+      setExplicitPage(targetPage);
     }
   }, [
     activeDisplayAyah,
@@ -325,6 +364,13 @@ export default function App() {
     setHiddenAnchorAyahs(new Set());
 
     const cachedLayout = MushafLayoutService.getCachedPage(clamped);
+    if (!cachedLayout) {
+      pendingPageCursorSyncRef.current = clamped;
+      void MushafLayoutService.getPage(clamped).catch(() => {});
+    } else {
+      pendingPageCursorSyncRef.current = null;
+    }
+
     const exactStart = cachedLayout
       ? MushafLayoutService.getFirstAyahOnPage(cachedLayout, match.id)
       : null;

@@ -38,8 +38,8 @@ export type {
 };
 
 const PRESET_STORAGE_KEY = 'murattal-preset-v1';
-const OPT_IN_UNVERIFIED_STORAGE_KEY = 'murattal-optin-unverified-v1';
-const OPT_IN_EXP_TAJWEED_STORAGE_KEY = 'murattal-exp-tajweed-v1';
+const OPT_IN_UNVERIFIED_STORAGE_KEY = 'murattal-optin-unverified-v2';
+const OPT_IN_EXP_TAJWEED_STORAGE_KEY = 'murattal-exp-tajweed-v2';
 const CONTEXT_MODE_STORAGE_KEY = 'murattal-context-mode-v1';
 
 function readStoredPreset(): SitePreset {
@@ -93,8 +93,8 @@ export function useTajweedSession() {
       appVersion: '1.0.0',
       appBuild: '1',
       preset: readStoredPreset(),
-      optInUnverified: readStoredBool(OPT_IN_UNVERIFIED_STORAGE_KEY, false),
-      includeExperimentalTajweed: readStoredBool(OPT_IN_EXP_TAJWEED_STORAGE_KEY, false),
+      optInUnverified: readStoredBool(OPT_IN_UNVERIFIED_STORAGE_KEY, true),
+      includeExperimentalTajweed: readStoredBool(OPT_IN_EXP_TAJWEED_STORAGE_KEY, true),
       contextMode: readStoredContextMode(),
       onEnergy: (energy) => {
         audioEnergyRef.current = energy;

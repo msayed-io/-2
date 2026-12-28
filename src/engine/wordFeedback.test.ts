@@ -460,3 +460,42 @@ test('summarizeAyahFeedback deduplicates long_to_short against madd and suppress
   assert.equal(severeWord.words['1:1']?.notes[0].kind, 'letter');
 });
 
+test('summarizeAyahFeedback never marks skipped zero-frame gap words as green matched in incomplete takes', () => {
+  const res = makeBaseResult();
+  res.sites = [];
+  res.gemination = [];
+  res.madd.items = [];
+  res.qalqalah = [];
+  // Only word 0 (5 units) and word 6 aligned; words 1..5 have 0 frames (<40% of 7 words aligned)
+  res.path = [4, 31, 14, 24, 32, 3, 31, 4, 32, 5, 31, 6, 32, 7, 31, 8, 32, 9, 31, 10, 32, 11, 31, 12, 32];
+  res.path_word = [0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6];
+  res.spans = res.path.map((_id, i) => {
+    const rw = res.path_word[i];
+    if (rw === 0 || rw === 6) return [i, i * 2 + 1, i * 2 + 3] as [number, number, number];
+    return [i, -1, -1] as [number, number, number];
+  });
+
+  const summary = summarizeAyahFeedback({
+    ayah: 3,
+    refWordCount: 7,
+    displayWordCount: 7,
+    result: res,
+    preset: 'strict',
+    calibrationStatus: {
+      sites: {},
+      madd: 'validated',
+      qalqalah: 'validated',
+      gemination: 'validated',
+    },
+    isCompleteAyah: false,
+  });
+
+  for (let skippedDisp = 1; skippedDisp <= 5; skippedDisp++) {
+    assert.notEqual(
+      summary.words[`3:${skippedDisp}`]?.status,
+      'matched',
+      `Skipped zero-frame word 3:${skippedDisp} must NEVER be marked matched green`,
+    );
+  }
+});
+

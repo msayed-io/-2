@@ -208,3 +208,36 @@ test('waqf sukun tolerance and boundary idgham mutamathilayn match cleanly', () 
   assert.equal(state.committedWords['1:0']?.status, 'matched');
   assert.equal(state.committedWords['1:1']?.status, 'matched');
 });
+
+test('single recurring word across ayahs never hijacks cursor backward to an earlier ayah', () => {
+  // Simulate ayah 1 (earlier page) AND ayah 2 (current page) both containing a long word like "المؤمنون"
+  const recurringWordUnits = [2, 23, 25, 33, 2, 25, 32, 26, 33, 26]; // 10 units
+  const timeline = buildPhonemeTimeline([
+    {
+      ayah: 1,
+      words: [
+        { index: 0, units: [22, 31, 5] },
+        { index: 1, units: recurringWordUnits },
+      ],
+    },
+    {
+      ayah: 2,
+      words: [
+        { index: 0, units: [24, 31, 23, 34, 15] }, // 2:0 (hesitation / mismatch start)
+        { index: 1, units: recurringWordUnits }, // 2:1 (current ayah's occurrence)
+      ],
+    },
+  ]);
+
+  // Cursor anchored on ayah 2 word 0 -> noise followed by speaking the long recurring word once
+  let state = createInitialAlignState(timeline, 2, 0);
+  const stream = [
+    19, 19, 19, 19, 19, 19, // unrelated opening noise forcing Step 3 reanchor evaluation
+    ...recurringWordUnits,
+  ].map((id, i) => makeTok(id, i));
+
+  state = alignStreamingTake(timeline, state, stream, stream.length, { isFinal: true });
+  // Must stay on ayah 2 and NEVER jump backward to ayah 1!
+  assert.equal(state.activeAyah, 2);
+});
+

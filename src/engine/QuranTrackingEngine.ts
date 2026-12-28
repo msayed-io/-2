@@ -136,6 +136,7 @@ export class QuranTrackingEngine {
   private dismissedKeys = new Set<string>();
   private currentSurah = 1;
   private originCheckedOnce = false;
+  private stopRequested = false;
 
   private uiStatus: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
   private loadingLabel = '';
@@ -165,8 +166,8 @@ export class QuranTrackingEngine {
 
   constructor(opts: QuranTrackingEngineOptions = {}) {
     this.preset = opts.preset ?? 'strict';
-    this.optInUnverified = opts.optInUnverified ?? false;
-    this.includeExperimentalTajweed = opts.includeExperimentalTajweed ?? false;
+    this.optInUnverified = opts.optInUnverified ?? true;
+    this.includeExperimentalTajweed = opts.includeExperimentalTajweed ?? true;
     this.contextMode = opts.contextMode ?? 'accurate';
     this.onEnergyCallback = opts.onEnergy;
 
@@ -645,13 +646,17 @@ export class QuranTrackingEngine {
         });
 
         const lastWordThreshold = Math.max(0, cached.refWords.length - 1);
+        const ayahHasCommittedWord = Boolean(
+          finalAlign &&
+            Object.values(finalAlign.committedWords).some((c) => c.ayah === a),
+        );
         const isCompleteAyah =
           clipName !== null ||
-          a < toAyah ||
+          (a < toAyah && ayahHasCommittedWord) ||
           !finalAlign ||
           a !== finalAlign.activeAyah ||
-          (finalAlign.activeWordIndex >= lastWordThreshold && finalAlign.subwordProgress >= 0.55) ||
-          Boolean(finalAlign.committedWords[`${a}:${lastWordThreshold}`]);
+          Boolean(finalAlign.committedWords[`${a}:${lastWordThreshold}`]) ||
+          (finalAlign.activeWordIndex >= lastWordThreshold && finalAlign.subwordProgress >= 0.8);
 
         const ayahStartWordIndex = a === startAyah ? startWordIndex : 0;
         const skipFinalWordWasl = Boolean(
@@ -680,6 +685,31 @@ export class QuranTrackingEngine {
         });
 
         this.masteryTracker.ingestAyahFeedback(surah, summary, this.dismissedKeys);
+
+        // Reconcile live committed words against calibrated post-take feedback so
+        // unrecited / false-live words never stay painted green after take ends.
+        if (this.tracking) {
+          const nextCommitted = { ...this.tracking.committedWords };
+          let mutated = false;
+          const ayahPrefix = `${a}:`;
+          for (const k of Object.keys(nextCommitted)) {
+            if (!k.startsWith(ayahPrefix)) continue;
+            const calibratedItem = summary.words[k];
+            if (!calibratedItem) {
+              delete nextCommitted[k];
+              mutated = true;
+            } else if (nextCommitted[k] !== calibratedItem.status) {
+              nextCommitted[k] = calibratedItem.status;
+              mutated = true;
+            }
+          }
+          if (mutated) {
+            this.tracking = {
+              ...this.tracking,
+              committedWords: nextCommitted,
+            };
+          }
+        }
 
         perAyahOutcome[a] = summary.outcome;
         if (!summary.outcome.correct) {
@@ -761,10 +791,11 @@ export class QuranTrackingEngine {
     verses?: EngineVerseLike[];
     from?: TajweedClip;
   }): Promise<{ text: string; diagnosis: TajweedDiagnosis | null } | null> {
-    if (this.listening) return null;
+    if (this.listening || this.evaluating) return null;
     await this.modelManager.closeActiveSession();
 
     const startWord = opts.startWordIndex ?? 0;
+    this.stopRequested = false;
     this.currentSurah = opts.surah;
     this.error = null;
     this.heardText = '';
@@ -788,31 +819,39 @@ export class QuranTrackingEngine {
     try {
       this.modelManager.prepareTakeFlags();
       if (!opts.from) {
-        this.listening = true;
+        this.modelManager.unlockAudioGesture();
+        this.evaluating = true;
         this.activeSource = 'mic';
         this.emit();
       }
 
+      const warmModel = this.modelManager.loadedModel;
       const micPromise = opts.from ? Promise.resolve(null) : this.modelManager.openMicrophone();
       const readyPromise = this.ensureReady();
+      const warmRefPromise = warmModel
+        ? this.referenceManager.loadSingleAyahReference(warmModel, opts.surah, opts.ayah, opts.verses)
+        : null;
 
       const [mic, { model }] = await Promise.all([micPromise, readyPromise]);
       if (mic) this.modelManager.attachMic(mic);
 
-      if (this.modelManager.isCancelledBeforeOpen()) {
+      if (this.stopRequested || this.modelManager.isCancelledBeforeOpen()) {
         this.modelManager.releaseMic();
         this.listening = false;
+        this.evaluating = false;
         this.activeSource = null;
         this.emit();
         return null;
       }
 
-      const primaryRef = await this.referenceManager.loadSingleAyahReference(
-        model,
-        opts.surah,
-        opts.ayah,
-        opts.verses,
-      );
+      const primaryRef = warmRefPromise
+        ? await warmRefPromise
+        : await this.referenceManager.loadSingleAyahReference(
+            model,
+            opts.surah,
+            opts.ayah,
+            opts.verses,
+          );
       const initialEntries: CachedAyahReference[] = [];
       if (primaryRef) initialEntries.push(primaryRef);
 
@@ -823,9 +862,10 @@ export class QuranTrackingEngine {
         if (cached) initialEntries.push(cached);
       }
 
-      if (this.modelManager.isCancelledBeforeOpen()) {
+      if (this.stopRequested || this.modelManager.isCancelledBeforeOpen()) {
         this.modelManager.releaseMic();
         this.listening = false;
+        this.evaluating = false;
         this.activeSource = null;
         this.emit();
         return null;
@@ -857,21 +897,16 @@ export class QuranTrackingEngine {
       this.lastActivityAtMs = Date.now();
       this.lastTokenSignature = '';
       this.tracking = this.toDisplayTrackingSnapshot(initAlign);
-      this.emit();
 
       void this.referenceManager
         .loadAyahReferencesForRange(model, opts.surah, opts.ayah, opts.verses)
         .then((fullEntries) => {
-          if (this.modelManager.isCancelledBeforeOpen() || fullEntries.length === 0) return;
+          if (this.stopRequested || this.modelManager.isCancelledBeforeOpen() || fullEntries.length === 0) return;
           const expanded = fullEntries.filter((e) => e.ayah >= opts.ayah);
           if (expanded.length > initialEntries.length) {
             this.timeline = applyEntriesToTimeline(expanded);
           }
         });
-
-      this.listening = true;
-      this.activeSource = opts.from ? 'clip' : 'mic';
-      this.emit();
 
       const session = await this.modelManager.startSession({
         model,
@@ -880,9 +915,10 @@ export class QuranTrackingEngine {
       });
       this.modelManager.bindActiveSession(session);
 
-      if (this.modelManager.isCancelledBeforeOpen()) {
+      if (this.stopRequested || this.modelManager.isCancelledBeforeOpen()) {
         await this.modelManager.cancelTake();
         this.listening = false;
+        this.evaluating = false;
         this.activeSource = null;
         this.emit();
         return null;
@@ -892,6 +928,11 @@ export class QuranTrackingEngine {
       const micPumpPromise = mic
         ? this.modelManager.pumpMicrophone(mic, session)
         : Promise.resolve();
+
+      this.evaluating = false;
+      this.listening = true;
+      this.activeSource = opts.from ? 'clip' : 'mic';
+      this.emit();
 
       let latestText = '';
       for await (const chunk of session.chunks) {
@@ -979,6 +1020,7 @@ export class QuranTrackingEngine {
       const formatted = formatSdkErrorAr(err);
       this.error = formatted;
       this.listening = false;
+      this.evaluating = false;
       this.activeSource = null;
       this.modelManager.releaseMic();
       await this.modelManager.cancelTake();
@@ -1009,19 +1051,36 @@ export class QuranTrackingEngine {
   }
 
   async stop(): Promise<void> {
+    this.stopRequested = true;
     this.modelManager.markCancelBeforeOpen();
     this.modelManager.releaseMic();
+
+    const activeSess = this.modelManager.getActiveSession();
+    if (this.listening || activeSess) {
+      this.listening = false;
+      this.activeSource = null;
+      this.evaluating = Boolean(activeSess);
+      this.emit();
+    }
+
     try {
       await this.modelManager.finishActiveSession();
     } catch {
       // finish resolves stream cleanly or already ended
+    } finally {
+      if (!this.modelManager.getActiveSession() && this.evaluating && !this.lastTakeRaw) {
+        this.evaluating = false;
+        this.emit();
+      }
     }
   }
 
   async cancel(): Promise<void> {
+    this.stopRequested = true;
     this.modelManager.markCancelBeforeOpen();
     await this.modelManager.cancelTake();
     this.listening = false;
+    this.evaluating = false;
     this.activeSource = null;
     this.emit();
   }

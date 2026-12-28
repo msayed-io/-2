@@ -408,6 +408,15 @@ export function summarizeAyahFeedback(params: {
   }
 
   const unrecitedDisplayWords = new Set<number>();
+  const framesByDisplayWord = new Map<number, number>();
+  for (let rw = 0; rw < refWordCount; rw++) {
+    const dispIdx = mapRefWordToDisplayWordIndex(rw, refWordCount, displayWordCount);
+    framesByDisplayWord.set(
+      dispIdx,
+      (framesByDisplayWord.get(dispIdx) ?? 0) + (framesByRefWord.get(rw) ?? 0),
+    );
+  }
+
   const enoughSpeechForMidWordOmission =
     isCompleteAyah || alignedWordCount >= Math.max(2, Math.ceil(refWordCount * 0.4));
 
@@ -423,8 +432,15 @@ export function summarizeAyahFeedback(params: {
 
     const frames = framesByRefWord.get(rw) ?? 0;
     if (frames === 0 && !severityByDisplayWord.has(dispIdx)) {
+      const dispFrames = framesByDisplayWord.get(dispIdx) ?? 0;
       const wordLen = refWordUnitCounts?.[rw] ?? unitCountByRefWord.get(rw) ?? 3;
-      if (!enoughSpeechForMidWordOmission || wordLen < 3) {
+      if (!enoughSpeechForMidWordOmission) {
+        if (dispFrames === 0) {
+          unrecitedDisplayWords.add(dispIdx);
+        }
+        continue;
+      }
+      if (wordLen < 3) {
         continue;
       }
       const sitesForWord = result.sites.filter((s) => s.word === rw);

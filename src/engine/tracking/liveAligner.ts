@@ -529,13 +529,16 @@ export function alignStreamingTake(
     const maxLookahead = Math.min(2, timeline.words.length - 1 - committedIdx);
     for (let skip = 0; skip <= maxLookahead; skip++) {
       const candWord = timeline.words[committedIdx + skip];
-      const minNeeded = Math.max(1, Math.floor(candWord.canonicalLen * 0.65));
+      const minNeeded = Math.max(
+        candWord.canonicalLen >= 2 ? 2 : 1,
+        Math.floor(candWord.canonicalLen * 0.65),
+      );
       if (unreadIds.length < minNeeded) continue;
 
       const match = bestWordFullMatch(unreadIds, candWord);
       const skipPenalty = skip * 0.30;
       const totalScore = match.normalizedCost + skipPenalty;
-      const maxAllowedNorm = skip === 0 ? 0.45 : 0.28;
+      const maxAllowedNorm = skip === 0 ? 0.36 : 0.24;
 
       if (match.normalizedCost <= maxAllowedNorm && totalScore < bestScore) {
         bestScore = totalScore;
@@ -591,35 +594,55 @@ export function alignStreamingTake(
       const tailSlice = unread.slice(Math.max(0, unread.length - 14));
       const tailIds = tailSlice.map((t) => t.id);
 
+      const currentWord = timeline.words[committedIdx];
       let bestAnchorIdx = -1;
       let bestAnchorScore = Infinity;
       let bestAnchorConsume = 0;
 
       for (let wIdx = 0; wIdx < timeline.words.length; wIdx++) {
         const w1 = timeline.words[wIdx];
+        // Never hijack backward to an earlier ayah in the Surah (stops recurring words
+        // like "المؤمنون" from jumping back to an earlier ayah/page).
+        if (w1.ayah < currentWord.ayah) continue;
+
         const m1 = bestWordFullMatch(tailIds, w1);
         if (m1.normalizedCost > 0.32 || m1.consumeLen === 0) continue;
 
         let combinedScore = m1.normalizedCost;
         let totalConsume = m1.consumeLen;
+        let hasCorroboratingSecondWord = false;
 
         if (wIdx + 1 < timeline.words.length && tailIds.length - m1.consumeLen >= 2) {
           const remIds = tailIds.slice(m1.consumeLen);
           const w2 = timeline.words[wIdx + 1];
           if (remIds.length >= Math.max(2, Math.floor(w2.canonicalLen * 0.6))) {
             const m2 = bestWordFullMatch(remIds, w2);
+            if (m2.normalizedCost <= 0.32 && m2.consumeLen > 0) {
+              hasCorroboratingSecondWord = true;
+            }
             combinedScore = (m1.normalizedCost + m2.normalizedCost) / 2;
             totalConsume += m2.consumeLen;
           } else {
             const p2 = bestWordPartialMatch(remIds, w2);
+            if (p2.normalizedCost <= 0.28 && p2.coverage >= 0.4) {
+              hasCorroboratingSecondWord = true;
+            }
             combinedScore = (m1.normalizedCost + p2.normalizedCost) / 2;
           }
-        } else if (w1.canonicalLen < 5) {
+        }
+
+        const isCrossAyah = w1.ayah !== currentWord.ayah;
+        const isFarJump = Math.abs(wIdx - committedIdx) > 2;
+        if ((isCrossAyah || isFarJump || wIdx < committedIdx) && !hasCorroboratingSecondWord) {
+          continue;
+        }
+        if (!hasCorroboratingSecondWord && w1.canonicalLen < 5) {
           continue;
         }
 
-        const boundaryBonus = w1.wordIndex === 0 ? -0.05 : 0;
-        const candidateScore = combinedScore + boundaryBonus;
+        const distPenalty = Math.min(0.08, Math.abs(wIdx - committedIdx) * 0.005);
+        const boundaryBonus = w1.wordIndex === 0 ? -0.04 : 0;
+        const candidateScore = combinedScore + distPenalty + boundaryBonus;
 
         if (combinedScore <= 0.25 && candidateScore < bestAnchorScore) {
           bestAnchorScore = candidateScore;

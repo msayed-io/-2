@@ -26,7 +26,8 @@ src/
     ├── tracking/                   # Streaming live phonetic alignment & re-anchoring
     │   ├── liveAligner.ts          # Windowed DP aligner, Uthmani tokenizer & adaptive speech velocity estimator
     │   ├── alignmentEngine.ts      # Stateful live cursor & progress tracker
-    │   └── reanchorEngine.ts       # Hesitation, self-correction & mid-page jump auto-reanchor guard
+    │   ├── reanchorEngine.ts       # Hesitation, self-correction & mid-page jump auto-reanchor guard
+    │   └── capsuleController.ts    # Optical glyph capsule geometry, line-wrap ghost & cross-page guards
     │
     ├── evaluation/                 # Whole-take calibrated judgment (Strict Quran Lab spec)
     │   ├── feedbackEngine.ts       # Double-precision CTC forward-backward + Viterbi spans (`evaluateTake`)

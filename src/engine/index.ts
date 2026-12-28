@@ -19,6 +19,7 @@ export * from './core/referenceManager';
 export * from './tracking/liveAligner';
 export * from './tracking/alignmentEngine';
 export * from './tracking/reanchorEngine';
+export * from './tracking/capsuleController';
 
 export * from './evaluation/feedbackEngine';
 export * from './evaluation/phoneticInspector';

@@ -486,11 +486,41 @@ export class TajweedModelManager {
     this.setEnergy(this.verseAudioPlaying ? 0 : hasSpeech ? 0.72 : 0.12);
   }
 
-  async finishActiveSession(): Promise<any> {
+  unlockAudioGesture(): void {
+    try {
+      if (this.opts.micFactory || typeof window === 'undefined') return;
+      const Ctor =
+        (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext })
+          .AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctor) return;
+      const probe = new Ctor({ latencyHint: 'interactive' });
+      if (probe.state === 'suspended' && typeof probe.resume === 'function') {
+        void probe.resume().catch(() => {});
+      }
+      if (typeof probe.close === 'function') {
+        window.setTimeout(() => {
+          void probe.close().catch(() => {});
+        }, 250);
+      }
+    } catch {
+      // ignore unlock errors
+    }
+  }
+
+  async finishActiveSession(timeoutMs = 6000): Promise<any> {
     const s = this.activeSession;
     if (!s) return null;
     if (!this.finishPromise) {
-      this.finishPromise = s.finish();
+      this.finishPromise = Promise.race([
+        s.finish(),
+        new Promise<null>((resolve) => {
+          setTimeout(() => {
+            void s.cancel().catch(() => {});
+            resolve(null);
+          }, timeoutMs);
+        }),
+      ]);
     }
     const heads = await this.finishPromise;
     this.finishPromise = null;

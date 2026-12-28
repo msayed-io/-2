@@ -15,9 +15,13 @@ import {
 } from 'lucide-react';
 import type { AyahVerse, ChapterMeta } from '../data/quranLoader';
 import {
+  computeOpticalCapsuleRect,
   MADD_CLASS_LABELS_AR,
+  resolveCapsuleActiveWordKey,
+  resolveCapsuleTransitionMs,
   toArabicIndic,
   tokenizeUthmaniAyah,
+  type CapsuleRect,
   type LiveTrackingSnapshot,
   type LiveWordMatchStatus,
   type MasterySummary,
@@ -30,13 +34,6 @@ import {
   type MushafPageLayout,
 } from '../services/MushafLayoutService';
 import { QCF_TOTAL_PAGES } from '../services/qcfPackConfig';
-
-interface CapsuleRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
 
 interface MushafCapsuleStageProps {
   chapter: ChapterMeta | null;
@@ -215,10 +212,13 @@ export function MushafCapsuleStage({
 }: MushafCapsuleStageProps) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const wordRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const glyphRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
   const prevRectRef = useRef<CapsuleRect | null>(null);
   const lastScrolledLineRef = useRef<number | null>(null);
+  const pendingPageScrollRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
+  const awaitAutoSurfaceRef = useRef<boolean>(false);
 
   const [capsuleRect, setCapsuleRect] = useState<CapsuleRect | null>(null);
   const [ghostRect, setGhostRect] = useState<CapsuleRect | null>(null);
@@ -232,18 +232,13 @@ export function MushafCapsuleStage({
   }, [verses]);
 
   const activeWordKey = useMemo(() => {
-    if (tracking?.activeWordKey && verses.some((v) => v.ayah === tracking.activeAyah)) {
-      return tracking.activeWordKey;
-    }
-    const fallbackAyah = verses.some((v) => v.ayah === selectedAyah)
-      ? selectedAyah
-      : verses[0]?.ayah;
-    return fallbackAyah !== undefined ? `${fallbackAyah}:0` : null;
+    return resolveCapsuleActiveWordKey({ tracking, verses, selectedAyah });
   }, [selectedAyah, tracking, verses]);
 
   const subwordProgress = tracking?.subwordProgress ?? (listening ? 0.14 : 1);
   const liveCommitted = tracking?.committedWords ?? {};
   const skippedSet = useMemo(() => new Set(tracking?.skippedWordKeys ?? []), [tracking]);
+  const renderQcfMode = Boolean(qcfFontLoaded && qcfFontFamily && qcfPageLayout);
 
   const updateCapsulePosition = useMemo(() => {
     return () => {
@@ -260,44 +255,87 @@ export function MushafCapsuleStage({
 
       const sheetBox = sheet.getBoundingClientRect();
       const wordBox = targetEl.getBoundingClientRect();
-      if (wordBox.width === 0 || wordBox.height === 0) return;
+      const glyphEl = glyphRefs.current.get(activeWordKey);
+      let glyphBox: { left: number; top: number; width: number; height: number } | null = null;
+      if (glyphEl) {
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(glyphEl);
+          const rangeBox = range.getBoundingClientRect();
+          if (rangeBox.width > 0 && rangeBox.height > 0) {
+            glyphBox = rangeBox;
+          } else {
+            glyphBox = glyphEl.getBoundingClientRect();
+          }
+        } catch {
+          glyphBox = glyphEl.getBoundingClientRect();
+        }
+      }
 
-      const padX = 10;
-      const padY = 4;
       const fontSizePx = Number.parseFloat(window.getComputedStyle(targetEl).fontSize) || 34;
-      const maxPillH = Math.round(fontSizePx * 1.56);
-      const rawH = Math.min(wordBox.height + padY * 2, maxPillH);
-      const rawW = Math.max(wordBox.width + padX * 2, rawH * 1.15);
-      const centerX = wordBox.left - sheetBox.left + sheet.scrollLeft + wordBox.width / 2;
-      const centerY = wordBox.top - sheetBox.top + sheet.scrollTop + wordBox.height / 2;
+      const placement = computeOpticalCapsuleRect({
+        container: {
+          left: sheetBox.left,
+          top: sheetBox.top,
+          scrollLeft: sheet.scrollLeft,
+          scrollTop: sheet.scrollTop,
+        },
+        wordBox,
+        glyphBox,
+        fontSizePx,
+        prevRect: prevRectRef.current,
+        renderMode: renderQcfMode ? 'qpcV2' : 'uthmani-fallback',
+      });
 
-      const next: CapsuleRect = {
-        x: Math.round((centerX - rawW / 2) * 10) / 10,
-        y: Math.round((centerY - rawH / 2) * 10) / 10,
-        w: Math.round(rawW * 10) / 10,
-        h: Math.round(rawH * 10) / 10,
-      };
+      if (!placement.rect) return;
 
-      const prev = prevRectRef.current;
-      if (prev && Math.abs(next.y - prev.y) > prev.h * 0.55) {
-        setGhostRect(prev);
+      if (placement.isLineWrap && placement.ghostRect) {
+        setGhostRect(placement.ghostRect);
         window.setTimeout(() => {
           setGhostRect(null);
         }, 220);
       }
 
-      prevRectRef.current = next;
-      setCapsuleRect(next);
+      prevRectRef.current = placement.rect;
+      setCapsuleRect(placement.rect);
 
-      const quantizedLine = Math.round(next.y / 32);
-      if (listening && lastScrolledLineRef.current !== quantizedLine) {
-        lastScrolledLineRef.current = quantizedLine;
+      if (
+        pendingPageScrollRef.current === mushafPage &&
+        !versesLoading &&
+        !qcfFontLoading &&
+        !qcfLayoutLoading
+      ) {
+        if (renderQcfMode) {
+          pendingPageScrollRef.current = null;
+        } else if (selectedAyah > 1 && activeWordKey === `${selectedAyah}:0`) {
+          pendingPageScrollRef.current = null;
+          targetEl.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
+        }
+      }
+
+      if (
+        listening &&
+        placement.quantizedLine !== null &&
+        lastScrolledLineRef.current !== placement.quantizedLine
+      ) {
+        lastScrolledLineRef.current = placement.quantizedLine;
         targetEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
       }
     };
-  }, [activeWordKey, listening]);
+  }, [
+    activeWordKey,
+    listening,
+    mushafPage,
+    qcfFontLoading,
+    qcfLayoutLoading,
+    renderQcfMode,
+    selectedAyah,
+    versesLoading,
+  ]);
 
-  const renderQcfMode = Boolean(qcfFontLoaded && qcfFontFamily && qcfPageLayout);
+  useEffect(() => {
+    pendingPageScrollRef.current = mushafPage;
+  }, [mushafPage]);
 
   useLayoutEffect(() => {
     updateCapsulePosition();
@@ -323,8 +361,25 @@ export function MushafCapsuleStage({
   }, [updateCapsulePosition]);
 
   useEffect(() => {
-    if (listening) setActivePopoverKey(null);
-  }, [listening]);
+    if (listening) {
+      awaitAutoSurfaceRef.current = true;
+      setActivePopoverKey(null);
+      return;
+    }
+    if (awaitAutoSurfaceRef.current && masterySummary && masterySummary.weakSpots.length > 0) {
+      const first = masterySummary.weakSpots.find((ws) =>
+        verses.some((v) => v.ayah === ws.ayah),
+      ) ?? masterySummary.weakSpots[0];
+      if (first) {
+        awaitAutoSurfaceRef.current = false;
+        setActivePopoverKey(first.wordKey);
+        const el = wordRefs.current.get(first.wordKey);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+        }
+      }
+    }
+  }, [listening, masterySummary, verses]);
 
   const cancelLongPress = () => {
     if (longPressTimerRef.current !== null) {
@@ -355,7 +410,7 @@ export function MushafCapsuleStage({
         />
       )}
 
-      {/* Smooth Floating Word-Tracking Capsule (velocity calibrated to live speech pace) */}
+      {/* Smooth Frosted-Glass Word-Tracking Capsule (velocity calibrated & optically centered) */}
       {capsuleRect && (
         <div
           data-testid="ayah-glass-capsule"
@@ -366,16 +421,18 @@ export function MushafCapsuleStage({
             width: `${capsuleRect.w}px`,
             height: `${capsuleRect.h}px`,
             transform: `translate3d(${capsuleRect.x}px, ${capsuleRect.y}px, 0)`,
-            transitionDuration: `${tracking?.estimatedTransitionMs ?? 115}ms`,
-            opacity: listening || tracking ? 1 : 0.65,
+            transitionDuration: `${resolveCapsuleTransitionMs(tracking)}ms`,
+            opacity: listening || tracking ? 1 : 0.72,
           }}
         >
-          <div
-            className="ayah-capsule-fill"
-            style={{
-              transform: `scaleX(${Math.max(0.08, Math.min(1, subwordProgress))})`,
-            }}
-          />
+          {listening && (
+            <div
+              className="ayah-capsule-fill"
+              style={{
+                transform: `scaleX(${Math.max(0.08, Math.min(1, subwordProgress))})`,
+              }}
+            />
+          )}
         </div>
       )}
 
@@ -602,7 +659,12 @@ export function MushafCapsuleStage({
                               className={`relative inline-block cursor-pointer rounded-md px-0.5 py-0.5 align-baseline font-inherit leading-[1.36] transition-colors focus-visible:outline-2 focus-visible:outline-[#63b3ff] ${toneClass}`}
                             >
                               <span
-                                className={`transition-opacity duration-150 ease-out ${
+                                ref={(el) => {
+                                  if (!wKey) return;
+                                  if (el) glyphRefs.current.set(wKey, el);
+                                  else glyphRefs.current.delete(wKey);
+                                }}
+                                className={`inline transition-opacity duration-150 ease-out ${
                                   isMasked ? 'select-none opacity-0' : 'opacity-100'
                                 }`}
                               >
@@ -776,7 +838,11 @@ export function MushafCapsuleStage({
                       className={`relative inline-block cursor-pointer rounded-md px-1.5 py-0.5 align-baseline font-inherit leading-[1.36] transition-colors focus-visible:outline-2 focus-visible:outline-[#63b3ff] ${toneClass}`}
                     >
                       <span
-                        className={`transition-opacity duration-150 ease-out ${
+                        ref={(el) => {
+                          if (el) glyphRefs.current.set(wKey, el);
+                          else glyphRefs.current.delete(wKey);
+                        }}
+                        className={`inline transition-opacity duration-150 ease-out ${
                           isMasked ? 'select-none opacity-0' : 'opacity-100'
                         }`}
                       >
