@@ -23,7 +23,7 @@ const LABELS: Record<VoiceOrbState, string> = {
  * - Dark mode: solid obsidian body (#0F1012) with strong sweeping liquid silver / platinum / cool-white ribbons
  * - Light mode: solid warm ivory body (#F6F3EC) with crisp sweeping charcoal / graphite / ink ribbons
  * - Zero outer glow, zero transparency bleed, zero harsh white circular spot
- * - Directly driven by real-time SDK Microphone PCM RMS energy via audioEnergyRef (0..1)
+ * - Prepared for the future recitation package via audioEnergyRef (0..1)
  */
 export function VoiceOrb({
   state,

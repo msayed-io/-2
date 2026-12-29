@@ -15,17 +15,16 @@ import {
 } from 'lucide-react';
 import type { AyahVerse, ChapterMeta } from '../data/quranLoader';
 import {
-  computeOpticalCapsuleRect,
   MADD_CLASS_LABELS_AR,
   resolveCapsuleActiveWordKey,
   resolveCapsuleTransitionMs,
   toArabicIndic,
-  type CapsuleRect,
   type LiveTrackingSnapshot,
   type LiveWordMatchStatus,
   type MasterySummary,
   type WordFeedbackItem,
-} from '../engine';
+} from '../ui/recitationShell';
+import { computeOpticalCapsuleRect, type CapsuleRect } from '../ui/capsuleGeometry';
 import {
   MushafLayoutService,
   type MushafPageLayout,

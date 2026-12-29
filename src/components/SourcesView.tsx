@@ -1,9 +1,9 @@
 import { ExternalLink } from 'lucide-react';
-import { toArabicIndic } from '../engine';
+import { toArabicIndic } from '../ui/recitationShell';
 
 /**
  * «المصادر» — Mandatory attribution page crediting QUL (KFGQPC V2 1421H layout),
- * King Fahd Glorious Quran Printing Complex (QPC V2 Font & Script), and TajweedFormer SDK.
+ * King Fahd Glorious Quran Printing Complex (QPC V2 Font & Script),.
  */
 export function SourcesView() {
   return (
@@ -80,12 +80,7 @@ export function SourcesView() {
         </ul>
       </section>
 
-      <section className="space-y-2 rounded-2xl bg-[#161616] p-4">
-        <h2 className="text-sm font-bold text-white">التعرف الصوتي ومراجع التجويد</h2>
-        <p className="text-xs leading-relaxed text-[#BCBCBC]">
-          يعمل التقييم الصوتي المحلي عبر حزمة Quran Lab TajweedFormer SDK (رخصة NPL-1.3)، ومراجع الأحكام مستمدة من ملفات <span dir="ltr">Quran-Lab/quran-tajweed-phonetics</span>.
-        </p>
-      </section>
+
     </div>
   );
 }

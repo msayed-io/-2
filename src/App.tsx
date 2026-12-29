@@ -1,21 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
   BookOpen,
   Download,
-  ExternalLink,
   Eye,
   EyeOff,
   FileText,
   Play,
-  RotateCcw,
   X,
 } from 'lucide-react';
 import { BottomControlCapsule } from './components/BottomControlCapsule';
-import { DiagnosticsView } from './components/DiagnosticsView';
 import { HifdhSummaryCard } from './components/HifdhSummaryCard';
 import { MaterialKeyboardArrowDownIcon } from './components/MaterialIcons';
-import { ModelDownloadDialog } from './components/ModelDownloadDialog';
 import { MushafCapsuleStage } from './components/MushafCapsuleStage';
 import { SourcesView } from './components/SourcesView';
 import { SurahIndexView } from './components/SurahIndexView';
@@ -38,9 +33,9 @@ import {
   type HifdhSessionSummary,
   type SitePreset,
   type StreamingContextMode,
-} from './engine';
+} from './ui/recitationShell';
 import { useQcfFont } from './hooks/useQcfFont';
-import { useTajweedSession } from './hooks/useTajweedSession';
+import { useRecitationShell } from './ui/recitationShell';
 import {
   MushafLayoutService,
   type MushafPageIndexEntry,
@@ -54,7 +49,7 @@ import {
   type ReciterId,
 } from './services/quranAudioService';
 
-type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'model' | 'sources';
+type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'sources';
 
 function readInitialPageFromUrl(): number {
   try {
@@ -88,10 +83,9 @@ export default function App() {
   const [awaitingHifdhSummary, setAwaitingHifdhSummary] = useState<boolean>(false);
   const [reciterId, setReciterIdState] = useState<ReciterId>(readStoredReciterId);
   const [selfCheckRunning, setSelfCheckRunning] = useState<boolean>(false);
-  const [showSdkErrorOverlay, setShowSdkErrorOverlay] = useState<boolean>(false);
 
   const prevListeningRef = useRef<boolean>(false);
-  const sdk = useTajweedSession();
+  const sdk = useRecitationShell();
   const ayahAudio = useAyahAudioPlayer(chapters, reciterId);
   const qcfFont = useQcfFont(currentPage);
 
@@ -106,10 +100,6 @@ export default function App() {
     saveStoredReciterId(next);
   };
 
-  // Suppress acoustic mic feed during verse audio playback
-  useEffect(() => {
-    sdk.setVerseAudioPlaying(Boolean(ayahAudio.playingAyahKey));
-  }, [ayahAudio.playingAyahKey, sdk.setVerseAudioPlaying]);
 
   useEffect(() => {
     let active = true;
@@ -146,13 +136,8 @@ export default function App() {
     };
   }, [selectedSurah]);
 
-  // Background pre-warm phonetic references for the active surah/ayah
-  useEffect(() => {
-    if (sdk.status !== 'ready' || verses.length === 0) return;
-    sdk.warmAyahReferences(selectedSurah, selectedAyah, verses);
-  }, [sdk.status, sdk.warmAyahReferences, selectedAyah, selectedSurah, verses]);
 
-  // Sync revealedKeys continuously from settled liveAligner words while listening
+  // Sync revealedKeys continuously from settled recitation events while listening
   useEffect(() => {
     const committed = sdk.tracking?.committedWords;
     if (!committed) return;
@@ -419,37 +404,15 @@ export default function App() {
   }, []);
 
   const handleOrbClick = () => {
-    if (sdk.listening) {
-      void sdk.stop();
-      return;
-    }
-    if (sdk.evaluating) return;
-    if (sdk.error) {
-      setShowSdkErrorOverlay(true);
-      return;
-    }
-    if (sdk.modelDownload.state !== 'ready') {
-      ayahAudio.stop();
-      setActiveSheet('model');
-      return;
-    }
-    ayahAudio.stop();
-    const startWord =
-      sdk.tracking?.activeAyah === selectedAyah ? sdk.tracking.activeWordIndex : 0;
-    void sdk.startMic(selectedSurah, selectedAyah, verses, startWord);
+    // The official quran_tarteel package will be connected in the next phase.
+    // Keep the visual control and this event boundary stable without starting audio now.
+    setActiveSheet('settings');
   };
 
   const handleRetryHifdh = () => {
     ayahAudio.stop();
-    if (sdk.modelDownload.state !== 'ready') {
-      setActiveSheet('model');
-      return;
-    }
-    sdk.clearFeedback();
     resetHifdhSession();
     setSelectedAyah(1);
-    sdk.setManualCursor(1, 0);
-    void sdk.startMic(selectedSurah, 1, verses, 0);
   };
 
   return (
@@ -545,28 +508,19 @@ export default function App() {
           }}
           onRetryFromWord={(ayah, wordIndex) => {
             ayahAudio.stop();
-            if (sdk.modelDownload.state !== 'ready') {
-              setActiveSheet('model');
-              return;
-            }
             setSelectedAyah(ayah);
-            void sdk.startMic(selectedSurah, ayah, verses, wordIndex);
+            sdk.setManualCursor(ayah, wordIndex, selectedSurah);
           }}
           onOpenRules={() => setActiveSheet('rules')}
         />
       </main>
 
       {/* Transient non-idle alerts only */}
-      {(sdk.tracking?.reanchored || ayahAudio.audioError) && (
+      {ayahAudio.audioError && (
         <div
           className="pointer-events-none fixed inset-x-4 z-30 flex flex-col items-center gap-2"
           style={{ top: 'calc(env(safe-area-inset-top, 0px) + 64px)' }}
         >
-          {sdk.tracking?.reanchored && (
-            <div className="rounded-full bg-[#161616] px-3.5 py-1 text-[11px] font-medium text-[#93C5FD]">
-              تمت متابعة التلاوة عند الآية {toArabicIndic(sdk.tracking.activeAyah)}
-            </div>
-          )}
           {ayahAudio.audioError && (
             <div
               role="status"
@@ -583,58 +537,6 @@ export default function App() {
               </button>
             </div>
           )}
-        </div>
-      )}
-
-      {/* SDK Error Alert — surfaced only on user action so Quran lines stay unobstructed while reading */}
-      {sdk.error && showSdkErrorOverlay && (
-        <div
-          className="pointer-events-none fixed inset-x-4 z-30 flex justify-center"
-          style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 78px)' }}
-        >
-          <div
-            role="alert"
-            className="pointer-events-auto flex w-full max-w-md flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[#161616] px-4 py-2.5 text-xs text-[#FCA5A5]"
-          >
-            <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <div>
-                <p className="font-medium leading-snug">{sdk.error.message}</p>
-                {sdk.error.code && (
-                  <p className="font-mono-tech mt-0.5 text-[10px] opacity-80">{sdk.error.code}</p>
-                )}
-              </div>
-            </div>
-            <div className="flex items-center gap-1.5">
-              {sdk.error.isEmbeddedBlock && typeof window !== 'undefined' && (
-                <a
-                  href={window.location.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-black"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  <span>فتح مستقل</span>
-                </a>
-              )}
-              <button
-                type="button"
-                onClick={() => void sdk.retryInit()}
-                className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>إعادة</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowSdkErrorOverlay(false)}
-                aria-label="إغلاق التنبيه"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
         </div>
       )}
 
@@ -674,15 +576,7 @@ export default function App() {
         </SheetOverlay>
       )}
 
-      {/* Local Voice Model Download Dialog */}
-      {activeSheet === 'model' && (
-        <ModelDownloadDialog
-          info={sdk.modelDownload}
-          onStartDownload={() => void sdk.startModelDownload()}
-          onClose={() => setActiveSheet('none')}
-        />
-      )}
-
+      {/* The official quran_tarteel integration will attach to this stable UI boundary in phase two. */}
       {/* Tajweed Rules Sheet */}
       {activeSheet === 'rules' && (
         <SheetOverlay title="مراجع أحكام التجويد" onClose={() => setActiveSheet('none')}>
@@ -819,24 +713,10 @@ export default function App() {
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
                 <div>
-                  <span className="font-semibold text-white">النموذج الصوتي المحلي</span>
-                  <p className="text-[11px] text-[#BCBCBC]">
-                    {sdk.modelDownload.state === 'ready'
-                      ? 'جاهز محلياً للعمل الفوري بدون إنترنت'
-                      : sdk.modelDownload.state === 'downloading'
-                        ? `جارٍ التنزيل (${Math.round(sdk.modelDownload.percent)}%)`
-                        : 'غير منزّل محلياً'}
-                  </p>
+                  <span className="font-semibold text-white">حزمة التلاوة الرسمية</span>
+                  <p className="text-[11px] text-[#BCBCBC]">واجهة التلاوة جاهزة للربط بالحزمة الرسمية في المرحلة التالية.</p>
                 </div>
-                <button
-                  type="button"
-                  data-testid="open-model-dialog-btn"
-                  onClick={() => setActiveSheet('model')}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/15"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{sdk.modelDownload.state === 'ready' ? 'إدارة النموذج' : 'تنزيل النموذج'}</span>
-                </button>
+                <span className="rounded-full bg-white/10 px-3 py-1.5 text-[11px] font-medium text-[#BCBCBC]">غير موصولة بعد</span>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
@@ -863,48 +743,7 @@ export default function App() {
                   <span>المصادر</span>
                 </button>
               </div>
-
-              {import.meta.env.DEV && sdk.sampleClips.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
-                  <span className="text-white">تجربة مقطع صوتي تجريبي</span>
-                  <button
-                    type="button"
-                    disabled={sdk.listening || sdk.status !== 'ready'}
-                    onClick={() => {
-                      setActiveSheet('none');
-                      void sdk.playSampleClip(selectedSurah, selectedAyah, sdk.sampleClips[0], verses);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-black disabled:opacity-45"
-                  >
-                    <Play className="h-3.5 w-3.5" />
-                    <span>تشغيل العيّنة</span>
-                  </button>
-                </div>
-              )}
             </section>
-
-            {sdk.heardText && (
-              <section className="rounded-2xl bg-[#161616] p-4">
-                <h2 className="text-xs font-semibold text-[#BCBCBC]">آخر ما سمعه النموذج</h2>
-                <p data-testid="heard-output" className="mt-2 text-sm leading-relaxed text-white" dir="rtl">
-                  {sdk.heardText}
-                </p>
-              </section>
-            )}
-
-            <DiagnosticsView
-              diagnosis={sdk.diagnosis}
-              originCheck={sdk.originCheck}
-              modelInfo={sdk.modelInfo}
-              selfCheck={sdk.selfCheck}
-              masterySummary={sdk.masterySummary}
-              onRefresh={() => void sdk.refreshDiagnosis()}
-              selfCheckRunning={selfCheckRunning}
-              onRunSelfCheck={() => {
-                setSelfCheckRunning(true);
-                void sdk.runSelfCheck().finally(() => setSelfCheckRunning(false));
-              }}
-            />
           </div>
         </SheetOverlay>
       )}

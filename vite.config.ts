@@ -330,7 +330,7 @@ export default defineConfig(() => {
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react', 'fflate'],
-      exclude: ['@quran-lab/tajweedformer'],
+      exclude: [],
     },
     build: {
       rollupOptions: {

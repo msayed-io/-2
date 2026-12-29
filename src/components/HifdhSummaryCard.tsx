@@ -1,5 +1,5 @@
 import { RotateCcw, X } from 'lucide-react';
-import { toArabicIndic, type HifdhSessionSummary } from '../engine';
+import { toArabicIndic, type HifdhSessionSummary } from '../ui/recitationShell';
 
 interface HifdhSummaryCardProps {
   summary: HifdhSessionSummary;

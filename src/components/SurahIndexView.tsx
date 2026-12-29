@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpLeft, Search, X } from 'lucide-react';
 import type { ChapterMeta } from '../data/quranLoader';
 import type { MushafPageIndexEntry } from '../services/MushafLayoutService';
-import { formatAyahCountAr, toArabicIndic } from '../engine';
+import { formatAyahCountAr, toArabicIndic } from '../ui/recitationShell';
 import { buildJuzEntries, chapterMatchesQuery } from '../services/surahIndexUtils';
 
 interface SurahIndexViewProps {

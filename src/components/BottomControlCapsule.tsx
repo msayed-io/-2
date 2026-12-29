@@ -1,5 +1,5 @@
 import type { MutableRefObject } from 'react';
-import type { EngineReadinessPhase } from '../engine';
+import type { EngineReadinessPhase } from '../ui/recitationShell';
 import { VoiceOrb, type VoiceOrbState } from './VoiceOrb';
 import {
   MaterialHomeIcon,
@@ -24,7 +24,7 @@ interface BottomControlCapsuleProps {
  * Bottom control bar matching the Madinah Mushaf OLED identity:
  * - Idle state: exact reference geometry (45x45 inert Home circle + 8px gap + 193x45 action capsule)
  * - Active state (listen / think): smoothly transitions to the signature solo liquid-silver
- *   <VoiceOrb /> capsule driven in real time by SDK PCM RMS audio energy.
+ *   <VoiceOrb /> capsule ready for the future recitation package.
  */
 export function BottomControlCapsule({
   orbState,
@@ -49,7 +49,7 @@ export function BottomControlCapsule({
         <div
           data-testid="bottom-control-capsule"
           data-listening={orbState === 'listen' ? 'true' : 'false'}
-          data-engine-state={readinessPhase}
+          data-shell-state={readinessPhase}
           className="solo-capsule-enter pointer-events-auto flex items-center justify-center"
         >
           <VoiceOrb
@@ -65,7 +65,7 @@ export function BottomControlCapsule({
         <div
           data-testid="bottom-control-capsule"
           data-listening="false"
-          data-engine-state={readinessPhase}
+          data-shell-state={readinessPhase}
           className="pointer-events-auto flex items-center"
           style={{ gap: '8px' }}
         >
