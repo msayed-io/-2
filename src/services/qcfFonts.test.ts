@@ -2,77 +2,64 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Unzip, UnzipInflate, UnzipPassThrough, zipSync } from 'fflate';
 import {
-  buildRangedProxyUrl,
-  extractQcfPageNumber,
   fontFileName,
   fontId,
   hasWoff2MagicHeader,
-  hasZipMagicHeader,
-  isPackMetadataCompatible,
-  parseContentRangeHeader,
-  QCF_ARCHITECTURE,
-  QCF_EXPECTED_PACK_BYTES,
-  QCF_FONT_PACK_TAG,
-  QCF_FONT_PACK_URL,
-  QCF_FONT_PACK_VERSION,
-  QCF_RANGE_CHUNK_BYTES,
   QCF_TOTAL_PAGES,
   validatePageNumber,
-  verifyExtractedFontMap,
-  type QcfFontPackMetadata,
 } from './qcfPackConfig';
 import {
   isValidMushafPageLayout,
-  normalizeQuranComPage,
   parseWordLocation,
   splitQcfWordGlyphs,
   stripArabicTrailingAyahNumber,
+  type MushafPageIndexEntry,
+  type MushafPageLayout,
 } from './MushafLayoutService';
+import {
+  QCF_FONT_BASE_PATH,
+  QCF_SELF_HOSTED_TAG,
+  QCF_SELF_HOSTED_VERSION,
+  QcfFontStorage,
+} from './QcfFontStorage';
 
-function makeFakeWoff2(size: number): Uint8Array {
-  const buf = new Uint8Array(size);
-  buf[0] = 0x77; // w
-  buf[1] = 0x4f; // O
-  buf[2] = 0x46; // F
-  buf[3] = 0x32; // 2
-  return buf;
-}
-
-test('official QCF pack constants and manifest match msayed-io/sakina v1.0.0-mushaf-fonts', () => {
-  assert.equal(
-    QCF_FONT_PACK_URL,
-    'https://github.com/msayed-io/sakina/releases/download/v1.0.0-mushaf-fonts/qcf-fonts.zip',
-  );
-  assert.equal(QCF_FONT_PACK_VERSION, 'v2_qcf_v1_remote');
-  assert.equal(QCF_FONT_PACK_TAG, 'v1.0.0-mushaf-fonts');
-  assert.equal(QCF_ARCHITECTURE, 'remote-first');
+test('self-hosted QPC V2 font manifest matches KFGQPC V2 1421H specification', () => {
   assert.equal(QCF_TOTAL_PAGES, 604);
-  assert.equal(QCF_EXPECTED_PACK_BYTES, 97_806_642);
+  assert.equal(QCF_FONT_BASE_PATH, '/fonts/qcf');
+  assert.equal(QCF_SELF_HOSTED_VERSION, 'qpc_v2_1421h_self_hosted');
+  assert.equal(QCF_SELF_HOSTED_TAG, 'KFGQPC-V2-1421H');
 
   const manifestPath = path.resolve(process.cwd(), 'public/fonts/qcf-fonts-manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-  assert.equal(manifest.version, 'v2_qcf_v1_remote');
+  assert.equal(manifest.version, QCF_SELF_HOSTED_VERSION);
   assert.equal(manifest.totalFonts, 604);
-  assert.equal(manifest.architecture, 'remote-first');
-  assert.equal(manifest.cdnUrl, QCF_FONT_PACK_URL);
-  assert.deepEqual(manifest.sampleFonts, ['p001.woff2', 'p002.woff2']);
+  assert.equal(manifest.architecture, 'self-hosted');
+  assert.equal(manifest.basePath, '/fonts/qcf');
+  assert.equal(manifest.sourceUrl, 'https://qul.tarteel.ai/resources/font/qpc-v2-font');
+  assert.equal(
+    manifest.licenceUrl,
+    'https://qul.tarteel.ai/resources/font/qpc-v2-font?tab=licence',
+  );
+  assert.equal(manifest.checksumsRef, '/data/mushaf/checksums.json');
 });
 
-test('development sample folder keeps only p001.woff2 and p002.woff2 with valid WOFF2 headers', () => {
+test('public/fonts/qcf contains all 604 self-hosted WOFF2 fonts with valid wOF2 headers', () => {
   const qcfDir = path.resolve(process.cwd(), 'public/fonts/qcf');
-  const files = fs.readdirSync(qcfDir).sort();
-  assert.deepEqual(files, ['p001.woff2', 'p002.woff2']);
+  const files = fs.readdirSync(qcfDir).filter((f) => f.endsWith('.woff2')).sort();
+  assert.equal(files.length, 604);
+  assert.equal(files[0], 'p001.woff2');
+  assert.equal(files[603], 'p604.woff2');
 
-  for (const name of files) {
+  for (const page of [1, 2, 3, 50, 187, 293, 604]) {
+    const name = fontFileName(page);
     const data = fs.readFileSync(path.join(qcfDir, name));
-    assert.ok(data.byteLength > 30_000, `${name} should exceed 30KB`);
+    assert.ok(data.byteLength > 4_000, `${name} should exceed 4KB`);
     assert.equal(hasWoff2MagicHeader(new Uint8Array(data)), true, `${name} must have wOF2 magic`);
   }
 });
 
-test('validatePageNumber, fontFileName, and fontId enforce 1..604 and QCF_PXXX format', () => {
+test('validatePageNumber, fontFileName, fontId, and getFontUrl enforce 1..604 self-hosted paths', () => {
   assert.equal(validatePageNumber(1), 1);
   assert.equal(validatePageNumber(91), 91);
   assert.equal(validatePageNumber(300), 300);
@@ -88,174 +75,73 @@ test('validatePageNumber, fontFileName, and fontId enforce 1..604 and QCF_PXXX f
   assert.equal(fontId(300), 'QCF_P300');
   assert.equal(fontId(604), 'QCF_P604');
 
+  assert.equal(QcfFontStorage.getFontUrl(1), '/fonts/qcf/p001.woff2');
+  assert.equal(QcfFontStorage.getFontUrl(604), '/fonts/qcf/p604.woff2');
+
   for (const invalid of [0, -1, 605, 1.5, Number.NaN]) {
     assert.throws(() => validatePageNumber(invalid));
   }
 });
 
-test('extractQcfPageNumber accepts nested p001..p604.woff2 and rejects non-font / executable entries', () => {
-  assert.equal(extractQcfPageNumber('p001.woff2'), 1);
-  assert.equal(extractQcfPageNumber('qcf-fonts/nested/p091.woff2'), 91);
-  assert.equal(extractQcfPageNumber('fonts\\p300.woff2'), 300);
-  assert.equal(extractQcfPageNumber('p604.woff2'), 604);
-
-  // Security & integrity rejections
-  assert.equal(extractQcfPageNumber('p000.woff2'), null);
-  assert.equal(extractQcfPageNumber('p605.woff2'), null);
-  assert.equal(extractQcfPageNumber('evil.js'), null);
-  assert.equal(extractQcfPageNumber('index.html'), null);
-  assert.equal(extractQcfPageNumber('script.sh'), null);
-  assert.equal(extractQcfPageNumber('../p001.woff2'), null);
-  assert.equal(extractQcfPageNumber('/p001.woff2'), null);
-  assert.equal(extractQcfPageNumber('qcf-fonts/'), null);
-});
-
-test('hasZipMagicHeader accepts PK\\x03\\x04 and rejects HTML or JSON error responses', () => {
-  assert.equal(hasZipMagicHeader(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14])), true);
-  assert.equal(hasZipMagicHeader(new TextEncoder().encode('<!DOCTYPE html><html>')), false);
-  assert.equal(hasZipMagicHeader(new TextEncoder().encode('{"error":"not found"}')), false);
-  assert.equal(hasZipMagicHeader(new TextEncoder().encode('[1,2,3]')), false);
-  assert.equal(hasZipMagicHeader(new Uint8Array([0x50, 0x4b])), false);
-});
-
-test('verifyExtractedFontMap enforces 604 unique valid WOFF2 files and >30KB samples for p001, p300, p604', () => {
-  const validMap = new Map<number, Uint8Array>();
-  for (let p = 1; p <= 604; p++) {
-    const size = p === 1 || p === 300 || p === 604 ? 35_000 : 8_000;
-    validMap.set(p, makeFakeWoff2(size));
-  }
-  assert.doesNotThrow(() => verifyExtractedFontMap(validMap));
-
-  // Missing page 91 -> rejected
-  const missingMap = new Map(validMap);
-  missingMap.delete(91);
-  assert.throws(() => verifyExtractedFontMap(missingMap));
-
-  // Small sample page 300 -> rejected
-  const smallSampleMap = new Map(validMap);
-  smallSampleMap.set(300, makeFakeWoff2(12_000));
-  assert.throws(() => verifyExtractedFontMap(smallSampleMap));
-
-  // Corrupt WOFF2 header -> rejected
-  const badMagicMap = new Map(validMap);
-  const badBuf = makeFakeWoff2(10_000);
-  badBuf[0] = 0x00;
-  badMagicMap.set(91, badBuf);
-  assert.throws(() => verifyExtractedFontMap(badMagicMap));
-});
-
-test('isPackMetadataCompatible rejects stale versions and incomplete extractions', () => {
-  const validMeta: QcfFontPackMetadata = {
-    fontPackVersion: QCF_FONT_PACK_VERSION,
-    fontPackTag: QCF_FONT_PACK_TAG,
-    fontPackUrl: QCF_FONT_PACK_URL,
-    extractedFontCount: 604,
-    downloadedAt: '2026-12-24T00:00:00.000Z',
-    status: 'ready',
-  };
-  assert.equal(isPackMetadataCompatible(validMeta), true);
-  assert.equal(isPackMetadataCompatible(null), false);
-  assert.equal(
-    isPackMetadataCompatible({ ...validMeta, fontPackVersion: 'v1_old_mushaf' }),
-    false,
-  );
-  assert.equal(
-    isPackMetadataCompatible({ ...validMeta, extractedFontCount: 603 }),
-    false,
-  );
-  assert.equal(
-    isPackMetadataCompatible({
-      ...validMeta,
-      fontPackUrl: 'https://github.com/mo01115285816-cyber/sakina/releases/download/v1.0.0-mushaf-fonts/qcf-fonts.zip',
-    }),
-    false,
-  );
-  assert.equal(isPackMetadataCompatible({ ...validMeta, status: 'failed' }), false);
-});
-
-test('streaming fflate.Unzip extracts all 604 WOFF2 fonts across chunk boundaries and ignores non-font files', () => {
-  const zipInput: Record<string, Uint8Array> = {};
-  for (let p = 1; p <= 604; p++) {
-    const size = p === 1 || p === 300 || p === 604 ? 32_000 : 5_000;
-    const prefix = p % 2 === 0 ? 'nested/' : '';
-    zipInput[`${prefix}${fontFileName(p)}`] = makeFakeWoff2(size);
-  }
-  zipInput['ignored.html'] = new TextEncoder().encode('<html>bad</html>');
-  zipInput['ignored.js'] = new TextEncoder().encode('alert(1)');
-
-  const zipped = zipSync(zipInput, { level: 0 });
-  assert.equal(hasZipMagicHeader(zipped), true);
-
-  const extracted = new Map<number, Uint8Array>();
-  const unzipper = new Unzip((file) => {
-    const page = extractQcfPageNumber(file.name);
-    if (page === null) return;
-    const chunks: Uint8Array[] = [];
-    file.ondata = (err, data, final) => {
-      if (err) throw err;
-      if (data?.length) chunks.push(data);
-      if (final) {
-        const total = chunks.reduce((s, c) => s + c.length, 0);
-        const merged = new Uint8Array(total);
-        let off = 0;
-        for (const c of chunks) {
-          merged.set(c, off);
-          off += c.length;
-        }
-        extracted.set(page, merged);
-      }
-    };
-    file.start();
-  });
-  unzipper.register(UnzipPassThrough);
-  unzipper.register(UnzipInflate);
-
-  const step = 65_536;
-  for (let i = 0; i < zipped.length; i += step) {
-    unzipper.push(zipped.subarray(i, Math.min(i + step, zipped.length)), i + step >= zipped.length);
-  }
-
-  assert.equal(extracted.size, 604);
-  verifyExtractedFontMap(extracted);
-});
-
-test('chapters.json page ranges cover Mushaf pages 1..604 including 1, 91, 300, 604', () => {
+test('chapters.json and page-index.json cover all 604 Mushaf pages and 114 surahs', () => {
   const chaptersPath = path.resolve(process.cwd(), 'public/data/chapters.json');
   const chapters = JSON.parse(fs.readFileSync(chaptersPath, 'utf-8')) as Array<{
     id: number;
     pages: [number, number];
   }>;
   assert.equal(chapters.length, 114);
-  for (const targetPage of [1, 91, 300, 604]) {
+  for (const targetPage of [1, 2, 3, 50, 187, 293, 604]) {
     const found = chapters.find((c) => targetPage >= c.pages[0] && targetPage <= c.pages[1]);
     assert.ok(found, `Page ${targetPage} must map to an existing Surah in chapters.json`);
   }
+
+  const indexPath = path.resolve(process.cwd(), 'public/data/mushaf/page-index.json');
+  const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8')) as MushafPageIndexEntry[];
+  assert.equal(index.length, 604);
+  assert.equal(index[0].p, 1);
+  assert.equal(index[0].l, 8);
+  assert.equal(index[1].p, 2);
+  assert.equal(index[1].l, 8);
+  assert.equal(index[2].p, 3);
+  assert.equal(index[2].l, 15);
+  assert.equal(index[603].p, 604);
+  assert.equal(index[603].l, 15);
 });
 
-test('range chunk helpers parse Content-Range, format proxy query URLs, and stay under proxy payload caps', () => {
-  assert.ok(QCF_RANGE_CHUNK_BYTES > 0 && QCF_RANGE_CHUNK_BYTES <= 4 * 1024 * 1024);
+test('QPC V2 page layouts satisfy strict schema and key page structures', () => {
+  const mushafDir = path.resolve(process.cwd(), 'public/data/mushaf');
 
-  assert.deepEqual(parseContentRangeHeader('bytes 0-2097151/97806642'), {
-    start: 0,
-    end: 2097151,
-    total: 97806642,
-  });
-  assert.equal(parseContentRangeHeader(null), null);
-  assert.equal(parseContentRangeHeader('bytes 500-100/97806642'), null);
-  assert.equal(parseContentRangeHeader('bytes 0-97806642/97806642'), null);
-  assert.equal(parseContentRangeHeader('invalid'), null);
+  const loadPage = (page: number): MushafPageLayout => {
+    const padded = String(page).padStart(3, '0');
+    const raw = JSON.parse(fs.readFileSync(path.join(mushafDir, `page-${padded}.json`), 'utf-8'));
+    assert.equal(isValidMushafPageLayout(raw), true, `page-${padded}.json must be valid`);
+    return raw as MushafPageLayout;
+  };
 
-  assert.equal(
-    buildRangedProxyUrl('/api/qcf-fonts.zip', 0, 2097151),
-    '/api/qcf-fonts.zip?start=0&end=2097151',
-  );
-  assert.equal(
-    buildRangedProxyUrl('https://github.com/msayed-io/sakina/releases/download/v1.0.0-mushaf-fonts/qcf-fonts.zip', 0, 2097151),
-    'https://github.com/msayed-io/sakina/releases/download/v1.0.0-mushaf-fonts/qcf-fonts.zip',
-  );
+  const p1 = loadPage(1);
+  assert.equal(p1.total_lines, 8);
+  assert.equal(p1.lines[0].line_type, 'surah_name');
+  assert.equal(p1.lines.every((l) => l.is_centered), true);
+
+  const p2 = loadPage(2);
+  assert.equal(p2.total_lines, 8);
+  assert.equal(p2.lines[0].line_type, 'surah_name');
+  assert.equal(p2.lines[1].line_type, 'basmallah');
+  assert.equal(p2.lines.every((l) => l.is_centered), true);
+
+  const p3 = loadPage(3);
+  assert.equal(p3.total_lines, 15);
+  assert.equal(p3.lines.every((l) => l.line_type === 'ayah' && !l.is_centered), true);
+
+  const p604 = loadPage(604);
+  assert.equal(p604.total_lines, 15);
+  for (const lineNum of [4, 9, 14, 15]) {
+    const ln = p604.lines.find((l) => l.line_number === lineNum);
+    assert.equal(ln?.is_centered, true, `Page 604 line ${lineNum} must be centered`);
+  }
 });
 
-test('QCF V2 glyph helpers parse word locations, split ayah-end medallions, and normalize Quran.com fallback', () => {
+test('QCF V2 glyph helpers parse word locations and split ayah-end medallions', () => {
   assert.deepEqual(parseWordLocation('1:1:4'), { surah: 1, ayah: 1, wordIndex: 3 });
   assert.deepEqual(parseWordLocation('2:2:1'), { surah: 2, ayah: 2, wordIndex: 0 });
   assert.equal(parseWordLocation('bad'), null);
@@ -270,20 +156,4 @@ test('QCF V2 glyph helpers parse word locations, split ayah-end medallions, and 
     ayahEndGlyph: null,
   });
   assert.equal(stripArabicTrailingAyahNumber('ٱلرَّحِيمِ ١'), 'ٱلرَّحِيمِ');
-
-  const normalized = normalizeQuranComPage(1, {
-    verses: [
-      {
-        verse_key: '1:1',
-        words: [
-          { char_type_name: 'word', text_uthmani: 'بِسْمِ', code_v2: '\uFC41', line_number: 2 },
-          { char_type_name: 'word', text_uthmani: 'ٱللَّهِ', code_v2: '\uFC42', line_number: 2 },
-          { char_type_name: 'end', text_uthmani: '١', code_v2: '\uFC43', line_number: 2 },
-        ],
-      },
-    ],
-  });
-  assert.ok(isValidMushafPageLayout(normalized));
-  assert.equal(normalized?.lines.length, 1);
-  assert.equal(normalized?.lines[0].words?.[1].qpcV2, '\uFC42 \uFC43');
 });

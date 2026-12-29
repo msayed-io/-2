@@ -4,18 +4,20 @@ import {
   BookOpen,
   Download,
   ExternalLink,
-  Moon,
+  Eye,
+  EyeOff,
+  FileText,
   Play,
   RotateCcw,
-  Sun,
   X,
 } from 'lucide-react';
 import { BottomControlCapsule } from './components/BottomControlCapsule';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { HifdhSummaryCard } from './components/HifdhSummaryCard';
+import { MaterialKeyboardArrowDownIcon } from './components/MaterialIcons';
 import { ModelDownloadDialog } from './components/ModelDownloadDialog';
 import { MushafCapsuleStage } from './components/MushafCapsuleStage';
-import { MushafFontsDialog } from './components/MushafFontsDialog';
+import { SourcesView } from './components/SourcesView';
 import { SurahIndexView } from './components/SurahIndexView';
 import { TajweedRulesView } from './components/TajweedRulesView';
 import type { VoiceOrbState } from './components/VoiceOrb';
@@ -28,7 +30,6 @@ import {
 import {
   buildHifdhSummary,
   findNextHiddenWordKey,
-  formatAyahCountAr,
   PAUSE_PROMPT_MS,
   PRESET_LABELS_AR,
   resolveSafeAutoPageTarget,
@@ -38,9 +39,12 @@ import {
   type SitePreset,
   type StreamingContextMode,
 } from './engine';
-import { useQcfFont, useQcfPackManager } from './hooks/useQcfFont';
+import { useQcfFont } from './hooks/useQcfFont';
 import { useTajweedSession } from './hooks/useTajweedSession';
-import { MushafLayoutService } from './services/MushafLayoutService';
+import {
+  MushafLayoutService,
+  type MushafPageIndexEntry,
+} from './services/MushafLayoutService';
 import { QCF_TOTAL_PAGES } from './services/qcfPackConfig';
 import {
   RECITERS,
@@ -50,28 +54,31 @@ import {
   type ReciterId,
 } from './services/quranAudioService';
 
-type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'fonts' | 'model';
+type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'model' | 'sources';
+
+function readInitialPageFromUrl(): number {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('page');
+    if (!raw) return 1;
+    const n = Number.parseInt(raw, 10);
+    if (Number.isInteger(n) && n >= 1 && n <= QCF_TOTAL_PAGES) return n;
+  } catch {
+    // ignore invalid query
+  }
+  return 1;
+}
 
 export default function App() {
   const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('murattal-theme');
-      if (saved === 'light') return false;
-      return true;
-    } catch {
-      return true;
-    }
-  });
-
   const [chapters, setChapters] = useState<ChapterMeta[]>([]);
+  const [pageIndex, setPageIndex] = useState<MushafPageIndexEntry[]>([]);
+  const [currentPage, setCurrentPage] = useState<number>(readInitialPageFromUrl);
   const [selectedSurah, setSelectedSurah] = useState<number>(1);
   const [selectedAyah, setSelectedAyah] = useState<number>(1);
-  const [explicitPage, setExplicitPage] = useState<number | null>(null);
   const [verses, setVerses] = useState<AyahVerse[]>([]);
-  const [versesLoading, setVersesLoading] = useState<boolean>(true);
 
-  // Hifdh / Memorization Mode state
+  // Hifdh / Memorization Mode state (preserved inside Settings)
   const [hifdhMode, setHifdhMode] = useState<boolean>(false);
   const [revealedKeys, setRevealedKeys] = useState<Set<string>>(() => new Set());
   const [hintedKeys, setHintedKeys] = useState<Set<string>>(() => new Set());
@@ -81,12 +88,17 @@ export default function App() {
   const [awaitingHifdhSummary, setAwaitingHifdhSummary] = useState<boolean>(false);
   const [reciterId, setReciterIdState] = useState<ReciterId>(readStoredReciterId);
   const [selfCheckRunning, setSelfCheckRunning] = useState<boolean>(false);
+  const [showSdkErrorOverlay, setShowSdkErrorOverlay] = useState<boolean>(false);
 
   const prevListeningRef = useRef<boolean>(false);
-  const pendingPageCursorSyncRef = useRef<number | null>(null);
   const sdk = useTajweedSession();
-  const qcfPack = useQcfPackManager();
   const ayahAudio = useAyahAudioPlayer(chapters, reciterId);
+  const qcfFont = useQcfFont(currentPage);
+
+  // Enforce dark #000000 Mushaf appearance permanently on root
+  useEffect(() => {
+    document.documentElement.classList.add('dark');
+  }, []);
 
   const handleChangeReciter = (next: ReciterId) => {
     ayahAudio.stop();
@@ -94,54 +106,47 @@ export default function App() {
     saveStoredReciterId(next);
   };
 
-  // Natlu-style software mute: suppress acoustic mic feed automatically during verse playback
+  // Suppress acoustic mic feed during verse audio playback
   useEffect(() => {
     sdk.setVerseAudioPlaying(Boolean(ayahAudio.playingAyahKey));
   }, [ayahAudio.playingAyahKey, sdk.setVerseAudioPlaying]);
 
   useEffect(() => {
-    const root = document.documentElement;
-    if (darkMode) root.classList.add('dark');
-    else root.classList.remove('dark');
-    try {
-      localStorage.setItem('murattal-theme', darkMode ? 'dark' : 'light');
-    } catch {
-      // ignore storage restrictions
-    }
-  }, [darkMode]);
-
-  useEffect(() => {
     let active = true;
-    loadChapters()
-      .then((list) => {
-        if (active) setChapters(list);
+    Promise.all([loadChapters(), MushafLayoutService.loadPageIndex()])
+      .then(([list, idx]) => {
+        if (!active) return;
+        setChapters(list);
+        setPageIndex(idx);
+        const entry = idx[currentPage - 1];
+        if (entry) {
+          setSelectedSurah(entry.s);
+        }
       })
       .catch(() => {});
     return () => {
       active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     let active = true;
-    setVersesLoading(true);
     loadSurahVerses(selectedSurah)
       .then((list) => {
         if (!active) return;
         setVerses(list);
-        setVersesLoading(false);
       })
       .catch(() => {
         if (!active) return;
         setVerses([]);
-        setVersesLoading(false);
       });
     return () => {
       active = false;
     };
   }, [selectedSurah]);
 
-  // Background pre-warm phonetic references for the active page so mic opening hits 0ms cache
+  // Background pre-warm phonetic references for the active surah/ayah
   useEffect(() => {
     if (sdk.status !== 'ready' || verses.length === 0) return;
     sdk.warmAyahReferences(selectedSurah, selectedAyah, verses);
@@ -157,7 +162,6 @@ export default function App() {
       let changed = false;
       const next = new Set(prev);
       for (const k of keys) {
-        // Strict Hifdh masking: only reveal words live when genuinely matched.
         if (committed[k] === 'matched' && !next.has(k)) {
           next.add(k);
           changed = true;
@@ -167,7 +171,6 @@ export default function App() {
     });
   }, [sdk.tracking?.committedWords]);
 
-  // Keep a lightweight clock running only while listening in Hifdh mode for 3.5s pause prompt
   useEffect(() => {
     if (!hifdhMode || !sdk.listening) return;
     setNowMs(Date.now());
@@ -175,7 +178,6 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [hifdhMode, sdk.listening]);
 
-  // Track transition from listening -> stopped to display Hifdh Session Summary cleanly
   useEffect(() => {
     const wasListening = prevListeningRef.current;
     prevListeningRef.current = sdk.listening;
@@ -208,96 +210,118 @@ export default function App() {
     verses,
   ]);
 
-  const currentChapter = chapters.find((c) => c.id === selectedSurah) ?? null;
-  const activeDisplayAyah = sdk.tracking?.activeAyah ?? selectedAyah;
-
-  const currentMushafPage = useMemo(() => {
-    if (!currentChapter) return 1;
-    const [startPage, endPage] = currentChapter.pages;
-    if (explicitPage !== null && explicitPage >= startPage && explicitPage <= endPage) {
-      return explicitPage;
-    }
-    if (startPage >= endPage) return startPage;
-    const cachedExact = MushafLayoutService.findCachedPageForAyah(
-      currentChapter.id,
-      activeDisplayAyah,
-    );
-    if (cachedExact !== null && cachedExact >= startPage && cachedExact <= endPage) {
-      return cachedExact;
-    }
-    const totalAyahs = Math.max(1, currentChapter.versesCount);
-    const pageSpan = endPage - startPage + 1;
-    const offset = Math.min(
-      pageSpan - 1,
-      Math.max(0, Math.floor(((activeDisplayAyah - 1) / totalAyahs) * pageSpan)),
-    );
-    return startPage + offset;
-  }, [activeDisplayAyah, currentChapter, explicitPage]);
-
-  const qcfFont = useQcfFont(currentMushafPage, qcfPack.uiState === 'ready');
-
-  // Sync selectedAyah + manual cursor immediately once a turned page's layout resolves
+  // Sync selectedSurah/selectedAyah whenever page layout resolves
   useEffect(() => {
-    if (sdk.listening || !qcfFont.pageLayout || !currentChapter) return;
-    const layout = qcfFont.pageLayout;
-    if (layout.page !== currentMushafPage) return;
-
-    const pendingPage = pendingPageCursorSyncRef.current;
-    const hasCurOnPage = MushafLayoutService.hasAyahOnPage(layout, currentChapter.id, selectedAyah);
-    if (pendingPage === currentMushafPage || !hasCurOnPage) {
-      pendingPageCursorSyncRef.current = null;
-      const firstOnPage = MushafLayoutService.getFirstAyahOnPage(layout, currentChapter.id);
-      if (firstOnPage) {
-        if (firstOnPage.surah !== selectedSurah) {
-          setSelectedSurah(firstOnPage.surah);
-        }
-        if (firstOnPage.ayah !== selectedAyah || pendingPage === currentMushafPage) {
-          setSelectedAyah(firstOnPage.ayah);
-          sdk.setManualCursor(firstOnPage.ayah, 0, firstOnPage.surah);
-        }
-      }
+    if (sdk.listening || !qcfFont.pageLayout) return;
+    if (qcfFont.pageLayout.page_number !== currentPage) return;
+    const firstOnPage = MushafLayoutService.getFirstAyahOnPage(qcfFont.pageLayout);
+    if (!firstOnPage) return;
+    const hasCurrent = MushafLayoutService.hasAyahOnPage(
+      qcfFont.pageLayout,
+      selectedSurah,
+      selectedAyah,
+    );
+    if (!hasCurrent) {
+      setSelectedSurah(firstOnPage.surah);
+      setSelectedAyah(firstOnPage.ayah);
+      sdk.setManualCursor(firstOnPage.ayah, 0, firstOnPage.surah);
     }
-  }, [
-    currentChapter,
-    currentMushafPage,
-    qcfFont.pageLayout,
-    sdk.listening,
-    sdk.setManualCursor,
-    selectedAyah,
-    selectedSurah,
-  ]);
+  }, [currentPage, qcfFont.pageLayout, sdk.listening, sdk.setManualCursor, selectedAyah, selectedSurah]);
+
+  const currentChapter = useMemo(() => {
+    const pageSurahId =
+      qcfFont.pageLayout?.page_number === currentPage
+        ? qcfFont.pageLayout.surah_number
+        : pageIndex[currentPage - 1]?.s ?? selectedSurah;
+    return chapters.find((c) => c.id === pageSurahId) ?? chapters.find((c) => c.id === selectedSurah) ?? null;
+  }, [chapters, currentPage, pageIndex, qcfFont.pageLayout, selectedSurah]);
+
+  const currentJuz = useMemo(() => {
+    if (qcfFont.pageLayout?.page_number === currentPage) {
+      return qcfFont.pageLayout.juz_number;
+    }
+    return pageIndex[currentPage - 1]?.j ?? 1;
+  }, [currentPage, pageIndex, qcfFont.pageLayout]);
+
+  const activeDisplayAyah = sdk.tracking?.activeAyah ?? selectedAyah;
 
   // Auto-turn Mushaf page forward only when live recitation advances past current page
   useEffect(() => {
     if (!sdk.listening || !qcfFont.pageLayout || !currentChapter) return;
     const hasAyah = MushafLayoutService.hasAyahOnPage(
       qcfFont.pageLayout,
-      currentChapter.id,
+      selectedSurah,
       activeDisplayAyah,
     );
     const cached = hasAyah
       ? null
-      : MushafLayoutService.findCachedPageForAyah(currentChapter.id, activeDisplayAyah);
+      : MushafLayoutService.findCachedPageForAyah(selectedSurah, activeDisplayAyah);
     const targetPage = resolveSafeAutoPageTarget({
       listening: sdk.listening,
       activeAyah: activeDisplayAyah,
       selectedAyah,
-      currentPage: currentMushafPage,
+      currentPage,
       surahPages: currentChapter.pages,
       hasAyahOnCurrentPage: hasAyah,
       cachedTargetPage: cached,
     });
     if (targetPage !== null) {
-      setExplicitPage(targetPage);
+      setCurrentPage(targetPage);
     }
-  }, [
-    activeDisplayAyah,
-    currentChapter,
-    currentMushafPage,
-    qcfFont.pageLayout,
-    sdk.listening,
-    selectedAyah,
-  ]);
+  }, [activeDisplayAyah, currentChapter, currentPage, qcfFont.pageLayout, sdk.listening, selectedAyah, selectedSurah]);
+
+  const resetHifdhSession = useCallback(() => {
+    setRevealedKeys(new Set());
+    setHintedKeys(new Set());
+    setHifdhSummary(null);
+    setAwaitingHifdhSummary(false);
+  }, []);
+
+  const handleSelectPage = useCallback(
+    (pageNumber: number) => {
+      ayahAudio.stop();
+      const clamped = Math.max(1, Math.min(QCF_TOTAL_PAGES, Math.trunc(pageNumber)));
+      sdk.clearFeedback();
+      resetHifdhSession();
+      setHiddenAnchorAyahs(new Set());
+      setCurrentPage(clamped);
+      const cached = MushafLayoutService.getCachedPage(clamped);
+      if (cached) {
+        const first = MushafLayoutService.getFirstAyahOnPage(cached);
+        if (first) {
+          setSelectedSurah(first.surah);
+          setSelectedAyah(first.ayah);
+          sdk.setManualCursor(first.ayah, 0, first.surah);
+        }
+      } else {
+        const idxEntry = pageIndex[clamped - 1];
+        if (idxEntry) {
+          setSelectedSurah(idxEntry.s);
+        }
+      }
+      setActiveSheet('none');
+    },
+    [ayahAudio, pageIndex, resetHifdhSession, sdk],
+  );
+
+  // Keyboard page turn (RTL book: ArrowLeft -> next page, ArrowRight -> previous page)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (activeSheet !== 'none' || sdk.listening) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) {
+        return;
+      }
+      if (e.key === 'ArrowLeft' && currentPage < QCF_TOTAL_PAGES) {
+        e.preventDefault();
+        handleSelectPage(currentPage + 1);
+      } else if (e.key === 'ArrowRight' && currentPage > 1) {
+        e.preventDefault();
+        handleSelectPage(currentPage - 1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeSheet, currentPage, handleSelectPage, sdk.listening]);
 
   const orbState: VoiceOrbState = sdk.listening
     ? 'listen'
@@ -337,66 +361,17 @@ export default function App() {
     verses,
   ]);
 
-  const resetHifdhSession = useCallback(() => {
-    setRevealedKeys(new Set());
-    setHintedKeys(new Set());
-    setHifdhSummary(null);
-    setAwaitingHifdhSummary(false);
-  }, []);
-
   const handleSelectSurah = (id: number) => {
     ayahAudio.stop();
     sdk.clearFeedback();
     resetHifdhSession();
     setHiddenAnchorAyahs(new Set());
-    setExplicitPage(null);
+    const ch = chapters.find((c) => c.id === id);
+    const startPage = ch ? ch.pages[0] : 1;
     setSelectedSurah(id);
     setSelectedAyah(1);
+    setCurrentPage(startPage);
     sdk.setManualCursor(1, 0, id);
-    setActiveSheet('none');
-  };
-
-  const handleSelectPage = (pageNumber: number) => {
-    ayahAudio.stop();
-    const clamped = Math.max(1, Math.min(QCF_TOTAL_PAGES, Math.trunc(pageNumber)));
-    const match = chapters.find((c) => clamped >= c.pages[0] && clamped <= c.pages[1]);
-    if (!match) return;
-    sdk.clearFeedback();
-    resetHifdhSession();
-    setHiddenAnchorAyahs(new Set());
-
-    const cachedLayout = MushafLayoutService.getCachedPage(clamped);
-    if (!cachedLayout) {
-      pendingPageCursorSyncRef.current = clamped;
-      void MushafLayoutService.getPage(clamped).catch(() => {});
-    } else {
-      pendingPageCursorSyncRef.current = null;
-    }
-
-    const exactStart = cachedLayout
-      ? MushafLayoutService.getFirstAyahOnPage(cachedLayout, match.id)
-      : null;
-
-    const targetSurah = exactStart?.surah ?? match.id;
-    const targetChapter = chapters.find((c) => c.id === targetSurah) ?? match;
-    const [startPage, endPage] = targetChapter.pages;
-    const pageSpan = Math.max(1, endPage - startPage + 1);
-    const approxAyah =
-      exactStart?.ayah ??
-      (clamped === startPage
-        ? 1
-        : Math.max(
-            1,
-            Math.min(
-              targetChapter.versesCount,
-              1 + Math.floor(((clamped - startPage) / pageSpan) * targetChapter.versesCount),
-            ),
-          ));
-
-    setSelectedSurah(targetSurah);
-    setSelectedAyah(approxAyah);
-    setExplicitPage(clamped);
-    sdk.setManualCursor(approxAyah, 0, targetSurah);
     setActiveSheet('none');
   };
 
@@ -411,7 +386,6 @@ export default function App() {
   };
 
   const handleSelectAyah = (ayah: number) => {
-    setExplicitPage(null);
     setSelectedAyah(ayah);
     if (!sdk.listening) {
       sdk.setManualCursor(ayah, 0);
@@ -421,11 +395,8 @@ export default function App() {
   const handleToggleHifdh = () => {
     setHifdhMode((prev) => {
       const next = !prev;
-      if (next) {
-        resetHifdhSession();
-      } else {
-        setHifdhSummary(null);
-      }
+      if (next) resetHifdhSession();
+      else setHifdhSummary(null);
       return next;
     });
   };
@@ -453,6 +424,10 @@ export default function App() {
       return;
     }
     if (sdk.evaluating) return;
+    if (sdk.error) {
+      setShowSdkErrorOverlay(true);
+      return;
+    }
     if (sdk.modelDownload.state !== 'ready') {
       ayahAudio.stop();
       setActiveSheet('model');
@@ -478,72 +453,56 @@ export default function App() {
   };
 
   return (
-    <div className="relative h-dvh w-full overflow-hidden bg-[#FBF8F1] text-[#141413] dark:bg-black dark:text-[#F5F2EA]">
-      {/* Minimal Single-Row Floating Header (matches video: Surah + Ayah info on right, Page badge on left) */}
-      <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between bg-linear-to-b from-[#FBF8F1]/95 via-[#FBF8F1]/80 to-transparent px-4 pt-3.5 pb-6 sm:px-7 dark:from-black/95 dark:via-black/80 dark:to-transparent">
+    <div className="relative h-dvh w-full overflow-hidden bg-black text-white">
+      {/* Top Capsule — exact spec: 15px side margin, 52px height, full pill, #161616, 4px below safe-area-inset-top */}
+      <header
+        dir="ltr"
+        data-testid="top-mushaf-capsule"
+        className="fixed z-30 flex h-[52px] items-center justify-between rounded-full bg-[#161616] px-[17px] text-white"
+        style={{
+          top: 'calc(env(safe-area-inset-top, 0px) + 4px)',
+          left: '15px',
+          right: '15px',
+        }}
+      >
+        {/* Left: Surah name (16px bold) + down arrow + «الجزء» (12px #BCBCBC) */}
         <button
           type="button"
           onClick={() => setActiveSheet('surahs')}
-          className="pointer-events-auto text-right transition-opacity hover:opacity-80"
+          data-testid="header-surah-btn"
+          aria-label={
+            currentChapter
+              ? `سورة ${currentChapter.nameArabic}، الجزء ${toArabicIndic(currentJuz)} — اختيار السورة`
+              : 'اختيار السورة'
+          }
+          className="flex min-h-[44px] cursor-pointer flex-col items-start justify-center text-left transition-opacity hover:opacity-80 focus-visible:outline-1 focus-visible:outline-white/60"
         >
-          <div className="text-base font-bold leading-tight text-[#141413] dark:text-[#F5F2EA]">
-            {currentChapter ? currentChapter.nameArabic : 'مُرتَّل'}
-          </div>
-          <div className="tabular-nums mt-0.5 text-[11px] text-[#6B655B] dark:text-white/55">
-            {currentChapter
-              ? `آية ${toArabicIndic(activeDisplayAyah)} من ${toArabicIndic(currentChapter.versesCount)} · ${formatAyahCountAr(currentChapter.versesCount)}`
-              : 'جارٍ التحميل...'}
-          </div>
+          <span className="flex items-center gap-1 leading-tight">
+            <span dir="rtl" className="text-[16px] font-bold leading-none text-white">
+              {currentChapter ? currentChapter.nameArabic : '—'}
+            </span>
+            <MaterialKeyboardArrowDownIcon size={20} className="shrink-0 text-white" />
+          </span>
+          <span dir="rtl" className="mt-[2px] text-[12px] font-normal leading-none text-[#BCBCBC]">
+            الجزء {toArabicIndic(currentJuz)}
+          </span>
         </button>
 
-        <div className="pointer-events-auto flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setActiveSheet('fonts')}
-            data-testid="open-qcf-fonts-btn"
-            aria-label="إدارة وتنزيل خطوط المصحف"
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              qcfPack.uiState === 'ready'
-                ? 'border-[#10B981]/30 bg-[#10B981]/10 text-[#065F46] dark:border-[#34D399]/30 dark:bg-[#10B981]/14 dark:text-[#6EE7B7]'
-                : qcfPack.uiState === 'downloading'
-                  ? 'border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#1E40AF] dark:text-[#93C5FD]'
-                  : 'border-black/10 bg-black/[0.04] text-[#4A463E] hover:bg-black/8 dark:border-white/12 dark:bg-white/[0.06] dark:text-white/80 dark:hover:bg-white/12'
-            }`}
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">
-              {qcfPack.uiState === 'ready'
-                ? 'خطوط المصحف'
-                : qcfPack.uiState === 'downloading'
-                  ? `${Math.round(qcfPack.progress.percent)}%`
-                  : 'تنزيل الخطوط'}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setDarkMode((prev) => !prev)}
-            aria-label={darkMode ? 'تفعيل الوضع النهاري' : 'تفعيل الوضع الليلي'}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 dark:text-white/65 dark:hover:bg-white/10"
-          >
-            {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveSheet('surahs')}
-            aria-label="رقم الصفحة — فتح فهرس السور"
-            data-testid="header-page-badge"
-            className="tabular-nums rounded-full border border-black/10 bg-black/[0.04] px-3 py-1 text-xs font-semibold text-[#141413] dark:border-white/12 dark:bg-white/[0.06] dark:text-white/85"
-          >
-            {currentChapter ? toArabicIndic(currentMushafPage) : '—'}
-          </button>
-        </div>
+        {/* Right: Arabic-Indic Page Number (15px bold) */}
+        <span
+          dir="rtl"
+          data-testid="header-page-badge"
+          className="tabular-nums text-[15px] font-bold leading-none text-white"
+        >
+          {toArabicIndic(currentPage)}
+        </span>
       </header>
 
-      {/* Full-Screen Distraction-Free Mushaf Stage */}
-      <main className="h-full w-full">
+      {/* Main Mushaf Page Stage — vertically centered between top capsule and bottom bar, zero scroll */}
+      <main className="h-full w-full bg-black">
         <MushafCapsuleStage
           chapter={currentChapter}
-          mushafPage={currentMushafPage}
+          mushafPage={currentPage}
           qcfFontFamily={qcfFont.fontFamily}
           qcfFontLoaded={qcfFont.isLoaded}
           qcfFontLoading={qcfFont.isLoading}
@@ -551,7 +510,6 @@ export default function App() {
           qcfPageLayout={qcfFont.pageLayout}
           qcfLayoutLoading={qcfFont.layoutLoading}
           verses={verses}
-          versesLoading={versesLoading}
           selectedAyah={selectedAyah}
           totalVersesCount={currentChapter?.versesCount ?? verses.length}
           listening={sdk.listening}
@@ -582,7 +540,6 @@ export default function App() {
           onToggleAnchorHidden={handleToggleAnchorHidden}
           onSkipToNextAyah={(nextAyah) => {
             sdk.clearFeedback();
-            setExplicitPage(null);
             setSelectedAyah(nextAyah);
             sdk.setManualCursor(nextAyah, 0, selectedSurah);
           }}
@@ -592,68 +549,59 @@ export default function App() {
               setActiveSheet('model');
               return;
             }
-            setExplicitPage(null);
             setSelectedAyah(ayah);
             void sdk.startMic(selectedSurah, ayah, verses, wordIndex);
           }}
           onOpenRules={() => setActiveSheet('rules')}
-          onOpenFontManager={() => setActiveSheet('fonts')}
         />
       </main>
 
-      {/* Transient Non-Idle Alerts Only (re-anchor notice or audio playback failure) */}
-      <div className="pointer-events-none fixed inset-x-4 top-[68px] z-30 flex flex-col items-center gap-2 sm:top-3.5">
-        {sdk.tracking?.reanchored && (
-          <div className="rounded-full border border-[#3B82F6]/30 bg-[#141416] px-3.5 py-1 text-[11px] font-medium text-[#93C5FD] shadow">
-            تمت متابعة التلاوة عند الآية {toArabicIndic(sdk.tracking.activeAyah)}
-          </div>
-        )}
-        {ayahAudio.audioError && (
-          <div
-            role="status"
-            className="pointer-events-auto flex items-center gap-2 rounded-full border border-[#EF4444]/35 bg-[#FAF7F2] px-3.5 py-1 text-[11px] text-[#991B1B] shadow-md dark:bg-[#1A1212] dark:text-[#FCA5A5]"
-          >
-            <span>{ayahAudio.audioError}</span>
-            <button
-              type="button"
-              onClick={ayahAudio.clearAudioError}
-              aria-label="إغلاق تنبيه الصوت"
-              className="rounded-full p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Dev-only sample test proof pill (cornered cleanly away from the Mushaf banner) */}
-      {import.meta.env.DEV && sdk.sampleAutoResult && (
+      {/* Transient non-idle alerts only */}
+      {(sdk.tracking?.reanchored || ayahAudio.audioError) && (
         <div
-          data-testid="ql-sample-output"
-          className="fixed bottom-24 left-4 z-20 hidden max-w-xs rounded-xl border border-black/10 bg-[#FAF7F2] px-3 py-2 text-[11px] text-[#141413] shadow-lg sm:block dark:border-white/12 dark:bg-[#141416] dark:text-white/85"
+          className="pointer-events-none fixed inset-x-4 z-30 flex flex-col items-center gap-2"
+          style={{ top: 'calc(env(safe-area-inset-top, 0px) + 64px)' }}
         >
-          <div className="font-semibold text-[#10B981] dark:text-[#6ef3d6]">
-            فحص عيّنة ({sdk.sampleAutoResult.clipName})
-          </div>
-          <p className="mt-0.5 truncate">{sdk.sampleAutoResult.text}</p>
+          {sdk.tracking?.reanchored && (
+            <div className="rounded-full bg-[#161616] px-3.5 py-1 text-[11px] font-medium text-[#93C5FD]">
+              تمت متابعة التلاوة عند الآية {toArabicIndic(sdk.tracking.activeAyah)}
+            </div>
+          )}
+          {ayahAudio.audioError && (
+            <div
+              role="status"
+              className="pointer-events-auto flex items-center gap-2 rounded-full bg-[#161616] px-3.5 py-1 text-[11px] text-[#FCA5A5]"
+            >
+              <span>{ayahAudio.audioError}</span>
+              <button
+                type="button"
+                onClick={ayahAudio.clearAudioError}
+                aria-label="إغلاق تنبيه الصوت"
+                className="rounded-full p-0.5 hover:bg-white/10"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 
-      {/* SDK Error Alert (cleanly above bottom capsule only on real errors) */}
-      {sdk.error && (
-        <div className="pointer-events-none fixed inset-x-4 bottom-24 z-30 flex justify-center">
+      {/* SDK Error Alert — surfaced only on user action so Quran lines stay unobstructed while reading */}
+      {sdk.error && showSdkErrorOverlay && (
+        <div
+          className="pointer-events-none fixed inset-x-4 z-30 flex justify-center"
+          style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 78px)' }}
+        >
           <div
             role="alert"
-            className="pointer-events-auto flex w-full max-w-md flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#EF4444]/35 bg-[#FAF7F2] px-4 py-2.5 text-xs text-[#991B1B] shadow-xl dark:border-[#F87171]/35 dark:bg-[#1A1212] dark:text-[#FCA5A5]"
+            className="pointer-events-auto flex w-full max-w-md flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-[#161616] px-4 py-2.5 text-xs text-[#FCA5A5]"
           >
             <div className="flex items-start gap-2">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <div>
                 <p className="font-medium leading-snug">{sdk.error.message}</p>
                 {sdk.error.code && (
-                  <p className="font-mono-tech mt-0.5 text-[10px] opacity-80">
-                    {sdk.error.code}
-                  </p>
+                  <p className="font-mono-tech mt-0.5 text-[10px] opacity-80">{sdk.error.code}</p>
                 )}
               </div>
             </div>
@@ -663,7 +611,7 @@ export default function App() {
                   href={window.location.href}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded-full bg-[#141416] px-2.5 py-1 text-[11px] font-medium text-white dark:bg-white dark:text-[#141416]"
+                  className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-black"
                 >
                   <ExternalLink className="h-3 w-3" />
                   <span>فتح مستقل</span>
@@ -672,17 +620,25 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void sdk.retryInit()}
-                className="inline-flex items-center gap-1 rounded-full border border-current/30 px-2.5 py-1 text-[11px] font-medium"
+                className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white"
               >
                 <RotateCcw className="h-3 w-3" />
                 <span>إعادة</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSdkErrorOverlay(false)}
+                aria-label="إغلاق التنبيه"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"
+              >
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Sleek Matte Bottom Control Capsule (Exact VoiceOrb + Icon-only Eye/EyeOff Hifdh toggle) */}
+      {/* Bottom Control Bar (exact reference when idle, liquid-silver VoiceOrb when active) */}
       <BottomControlCapsule
         orbState={orbState}
         readinessPhase={sdk.readinessPhase}
@@ -690,17 +646,7 @@ export default function App() {
         activeSource={sdk.activeSource}
         audioEnergyRef={sdk.audioEnergyRef}
         disabled={sdk.evaluating}
-        hifdhMode={hifdhMode}
-        canPrevAyah={Boolean(currentChapter && selectedAyah > 1 && !sdk.listening)}
-        canNextAyah={Boolean(
-          currentChapter && selectedAyah < currentChapter.versesCount && !sdk.listening,
-        )}
         onOrbClick={handleOrbClick}
-        onToggleHifdh={handleToggleHifdh}
-        onPrevAyah={() => handleSelectAyah(Math.max(1, selectedAyah - 1))}
-        onNextAyah={() =>
-          handleSelectAyah(Math.min(currentChapter?.versesCount ?? selectedAyah, selectedAyah + 1))
-        }
         onOpenSurahs={() => setActiveSheet('surahs')}
         onOpenSettings={() => setActiveSheet('settings')}
       />
@@ -714,29 +660,21 @@ export default function App() {
         />
       )}
 
-      {/* Surah Index Sheet */}
+      {/* Surah & Juz Index Sheet */}
       {activeSheet === 'surahs' && (
-        <SheetOverlay title="فهرس السور" onClose={() => setActiveSheet('none')}>
+        <SheetOverlay title="فهرس المصحف" onClose={() => setActiveSheet('none')}>
           <SurahIndexView
             chapters={chapters}
-            selectedSurah={selectedSurah}
-            currentPage={currentMushafPage}
+            pageIndex={pageIndex}
+            selectedSurah={currentChapter?.id ?? selectedSurah}
+            currentPage={currentPage}
             onSelectSurah={handleSelectSurah}
             onSelectPage={handleSelectPage}
           />
         </SheetOverlay>
       )}
 
-      {/* Mushaf QCF Fonts Download & Management Dialog */}
-      {activeSheet === 'fonts' && (
-        <MushafFontsDialog
-          manager={qcfPack}
-          onClose={() => setActiveSheet('none')}
-          onEnterReader={() => setActiveSheet('none')}
-        />
-      )}
-
-      {/* Local Voice Model Download & Warm-up Dialog */}
+      {/* Local Voice Model Download Dialog */}
       {activeSheet === 'model' && (
         <ModelDownloadDialog
           info={sdk.modelDownload}
@@ -752,16 +690,44 @@ export default function App() {
         </SheetOverlay>
       )}
 
+      {/* Mandatory Sources («المصادر») Attribution Sheet */}
+      {activeSheet === 'sources' && (
+        <SheetOverlay title="المصادر" onClose={() => setActiveSheet('none')}>
+          <SourcesView />
+        </SheetOverlay>
+      )}
+
       {/* Settings & Diagnostics Sheet */}
       {activeSheet === 'settings' && (
-        <SheetOverlay title="الإعدادات والتشخيص" onClose={() => setActiveSheet('none')}>
-          <div className="mx-auto max-w-2xl space-y-6 px-4 py-6 sm:px-6">
-            {/* Quick Controls */}
-            <section className="space-y-4 rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
+        <SheetOverlay title="الإعدادات" onClose={() => setActiveSheet('none')}>
+          <div className="mx-auto max-w-2xl space-y-5 px-4 py-6 sm:px-6">
+            <section className="space-y-4 rounded-2xl bg-[#161616] p-4">
+              {/* Preserved Hifdh Mode Toggle */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-bold">القارئ المعتمد للاستماع</h2>
-                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                  <h2 className="text-sm font-bold text-white">وضع التسميع والحفظ (إخفاء الكلمات)</h2>
+                  <p className="text-[11px] text-[#BCBCBC]">
+                    تظهر الكلمات تدريجياً أثناء التلاوة أو بالضغط على الموضع المخفي
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="hifdh-toggle"
+                  aria-pressed={hifdhMode}
+                  onClick={handleToggleHifdh}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold ${
+                    hifdhMode ? 'bg-white text-black' : 'bg-white/10 text-white'
+                  }`}
+                >
+                  {hifdhMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  <span>{hifdhMode ? 'مفعّل' : 'إيقاف'}</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
+                <div>
+                  <h2 className="text-sm font-bold text-white">القارئ المعتمد للاستماع</h2>
+                  <p className="text-[11px] text-[#BCBCBC]">
                     يُستخدم عند الضغط على رقم الآية أو الضغط المطوّل على أي كلمة
                   </p>
                 </div>
@@ -770,7 +736,7 @@ export default function App() {
                   data-testid="reciter-select"
                   value={reciterId}
                   onChange={(e) => handleChangeReciter(e.target.value as ReciterId)}
-                  className="cursor-pointer rounded-full border border-black/12 bg-white px-4 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
+                  className="cursor-pointer rounded-full bg-[#242424] px-4 py-1.5 text-xs font-medium text-white"
                 >
                   {RECITERS.map((r) => (
                     <option key={r.id} value={r.id}>
@@ -780,10 +746,10 @@ export default function App() {
                 </select>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 dark:border-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
                 <div>
-                  <h2 className="text-sm font-bold">دقة التقييم المعاير</h2>
-                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                  <h2 className="text-sm font-bold text-white">دقة التقييم المعاير</h2>
+                  <p className="text-[11px] text-[#BCBCBC]">
                     يُطبّق فوريّاً على الملاحظات والتنبيهات المسجّلة
                   </p>
                 </div>
@@ -792,7 +758,7 @@ export default function App() {
                   data-testid="preset-select"
                   value={sdk.preset}
                   onChange={(e) => sdk.setPreset(e.target.value as SitePreset)}
-                  className="cursor-pointer rounded-full border border-black/12 bg-white px-4 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
+                  className="cursor-pointer rounded-full bg-[#242424] px-4 py-1.5 text-xs font-medium text-white"
                 >
                   {(['strict', 'balanced', 'sensitive', 'very_sensitive'] as SitePreset[]).map(
                     (p) => (
@@ -804,10 +770,10 @@ export default function App() {
                 </select>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 dark:border-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
                 <div>
-                  <h2 className="text-sm font-bold">وضع سياق النموذج</h2>
-                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                  <h2 className="text-sm font-bold text-white">وضع سياق النموذج</h2>
+                  <p className="text-[11px] text-[#BCBCBC]">
                     اختيار التوازن بين عمق السياق الصوتي وسرعة التدفق اللحظي
                   </p>
                 </div>
@@ -816,115 +782,91 @@ export default function App() {
                   data-testid="context-mode-select"
                   value={sdk.contextMode}
                   onChange={(e) => sdk.setContextMode(e.target.value as StreamingContextMode)}
-                  className="cursor-pointer rounded-full border border-black/12 bg-white px-4 py-1.5 text-xs font-medium text-[#141413] dark:border-white/15 dark:bg-[#1E1E22] dark:text-[#F5F2EA]"
+                  className="cursor-pointer rounded-full bg-[#242424] px-4 py-1.5 text-xs font-medium text-white"
                 >
                   <option value="accurate">دقيق ومتوازن (التجويد والحركات)</option>
                   <option value="fast">استجابة فورية (أسرع تدفق)</option>
                 </select>
               </div>
 
-              <div className="space-y-3 border-t border-black/8 pt-3 dark:border-white/10">
+              <div className="space-y-3 border-t border-white/10 pt-3">
                 <div>
-                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs">
+                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-white">
                     <span className="font-medium">فحص إبدال الحروف والحركات (تشمل قيد التحقق)</span>
                     <input
                       type="checkbox"
                       data-testid="optin-unverified-toggle"
                       checked={sdk.optInUnverified}
                       onChange={(e) => sdk.setOptInUnverified(e.target.checked)}
-                      className="h-4 w-4 accent-[#63b3ff]"
+                      className="h-4 w-4 accent-white"
                     />
                   </label>
-                  <p className="mt-1 text-[11px] leading-snug text-[#6B655B] dark:text-white/55">
-                    يُفعِّل رصد إبدال الحروف وتبديل الحركات في النطق، ويُعلِّم الملاحظات قيد التحقق الإضافي بوضوح.
-                  </p>
                 </div>
 
-                <div className="border-t border-black/6 pt-2.5 dark:border-white/8">
-                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs">
+                <div className="border-t border-white/10 pt-2.5">
+                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-white">
                     <span className="font-medium">تضمين تنبيهات التجويد الأولية (المد والقلقلة والشدّة)</span>
                     <input
                       type="checkbox"
                       data-testid="experimental-tajweed-toggle"
                       checked={sdk.includeExperimentalTajweed}
                       onChange={(e) => sdk.setIncludeExperimentalTajweed(e.target.checked)}
-                      className="h-4 w-4 accent-[#63b3ff]"
+                      className="h-4 w-4 accent-white"
                     />
                   </label>
-                  <p className="mt-1 text-[11px] leading-snug text-[#6B655B] dark:text-white/55">
-                    رؤوس تجويد تجريبية؛ إيقافها يتجنّب التنبيهات الخاطئة على القراءات المتقنة ولا تغني عن التلقي على الشيخ.
-                  </p>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
                 <div>
-                  <span className="font-semibold">خطوط المصحف الشريف (QCF V2)</span>
-                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
-                    {qcfPack.uiState === 'ready'
-                      ? `مكتملة (${toArabicIndic(qcfPack.storedCount)} / ${toArabicIndic(QCF_TOTAL_PAGES)} صفحة)`
-                      : qcfPack.uiState === 'downloading'
-                        ? `جارٍ التنزيل (${Math.round(qcfPack.progress.percent)}%)`
-                        : qcfPack.uiState === 'needs_update'
-                          ? 'بحاجة للتحديث للإصدار v2_qcf_v1_remote'
-                          : 'غير منزّلة محلياً بالكامل'}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveSheet('fonts')}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/10"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>إدارة الخطوط</span>
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
-                <div>
-                  <span className="font-semibold">النموذج الصوتي المحلي</span>
-                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                  <span className="font-semibold text-white">النموذج الصوتي المحلي</span>
+                  <p className="text-[11px] text-[#BCBCBC]">
                     {sdk.modelDownload.state === 'ready'
                       ? 'جاهز محلياً للعمل الفوري بدون إنترنت'
                       : sdk.modelDownload.state === 'downloading'
                         ? `جارٍ التنزيل (${Math.round(sdk.modelDownload.percent)}%)`
-                        : sdk.modelDownload.state === 'warming'
-                          ? 'جارٍ التثبيت والتهيئة في الذاكرة...'
-                          : sdk.modelDownload.state === 'checking'
-                            ? 'جارٍ الفحص...'
-                            : sdk.modelDownload.state === 'error'
-                              ? 'تعذر التحميل أو الإعداد'
-                              : 'غير منزّل محلياً (~٥٥٫٥ م.ب)'}
+                        : 'غير منزّل محلياً'}
                   </p>
                 </div>
                 <button
                   type="button"
                   data-testid="open-model-dialog-btn"
                   onClick={() => setActiveSheet('model')}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/10"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/15"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>
-                    {sdk.modelDownload.state === 'ready' ? 'إدارة النموذج' : 'تنزيل النموذج'}
-                  </span>
+                  <span>{sdk.modelDownload.state === 'ready' ? 'إدارة النموذج' : 'تنزيل النموذج'}</span>
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
-                <span>مراجع أحكام التجويد في الكتب</span>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
+                <span className="text-white">مراجع أحكام التجويد في الكتب</span>
                 <button
                   type="button"
                   onClick={() => setActiveSheet('rules')}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/10"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/15"
                 >
                   <BookOpen className="h-3.5 w-3.5" />
                   <span>فتح المراجع</span>
                 </button>
               </div>
 
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
+                <span className="text-white">المصادر والتراخيص (QUL · مجمع الملك فهد)</span>
+                <button
+                  type="button"
+                  data-testid="open-sources-btn"
+                  onClick={() => setActiveSheet('sources')}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/15"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>المصادر</span>
+                </button>
+              </div>
+
               {import.meta.env.DEV && sdk.sampleClips.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
-                  <span>تجربة مقطع صوتي تجريبي</span>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
+                  <span className="text-white">تجربة مقطع صوتي تجريبي</span>
                   <button
                     type="button"
                     disabled={sdk.listening || sdk.status !== 'ready'}
@@ -932,7 +874,7 @@ export default function App() {
                       setActiveSheet('none');
                       void sdk.playSampleClip(selectedSurah, selectedAyah, sdk.sampleClips[0], verses);
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-[#141416] px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-45 dark:bg-white dark:text-[#141416]"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-black disabled:opacity-45"
                   >
                     <Play className="h-3.5 w-3.5" />
                     <span>تشغيل العيّنة</span>
@@ -941,17 +883,10 @@ export default function App() {
               )}
             </section>
 
-            {/* Heard Output Strip (if any) */}
             {sdk.heardText && (
-              <section className="rounded-2xl border border-black/10 bg-black/[0.02] p-4 dark:border-white/10 dark:bg-white/[0.04]">
-                <h2 className="text-xs font-semibold text-[#6B655B] dark:text-white/55">
-                  آخر ما سمعه النموذج
-                </h2>
-                <p
-                  data-testid="heard-output"
-                  className="mt-2 text-sm leading-relaxed text-[#141413] dark:text-[#F5F2EA]"
-                  dir="rtl"
-                >
+              <section className="rounded-2xl bg-[#161616] p-4">
+                <h2 className="text-xs font-semibold text-[#BCBCBC]">آخر ما سمعه النموذج</h2>
+                <p data-testid="heard-output" className="mt-2 text-sm leading-relaxed text-white" dir="rtl">
                   {sdk.heardText}
                 </p>
               </section>
@@ -991,20 +926,23 @@ function SheetOverlay({
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      className="fixed inset-0 z-50 flex flex-col bg-[#FBF8F1] text-[#141413] dark:bg-[#08080A] dark:text-[#F5F2EA]"
+      className="fixed inset-0 z-50 flex flex-col bg-black text-white"
     >
-      <div className="flex shrink-0 items-center justify-between border-b border-black/8 px-4 py-3 sm:px-6 dark:border-white/10">
-        <span className="text-sm font-bold">{title}</span>
+      <div
+        className="mx-auto flex w-full max-w-5xl shrink-0 items-center justify-between px-4 py-2.5 sm:px-6"
+        style={{ paddingTop: 'calc(env(safe-area-inset-top, 0px) + 10px)' }}
+      >
+        <span className="text-[17px] font-bold tracking-tight text-white">{title}</span>
         <button
           type="button"
           onClick={onClose}
           aria-label={`إغلاق ${title}`}
-          className="inline-flex h-9 w-9 items-center justify-center rounded-full text-[#4A463E] hover:bg-black/6 dark:text-white/70 dark:hover:bg-white/10"
+          className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-[#161616] text-white transition-colors hover:bg-white/15"
         >
-          <X className="h-5 w-5" />
+          <X className="h-[18px] w-[18px]" />
         </button>
       </div>
-      <div className="no-scrollbar flex-1 overflow-y-auto pb-10">{children}</div>
+      <div className="no-scrollbar flex-1 overflow-y-auto">{children}</div>
     </div>
   );
 }

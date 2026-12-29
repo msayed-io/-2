@@ -1,32 +1,47 @@
-import { getMushafPageRecord, putMushafPageRecord } from './qcfIndexedDb';
 import { QCF_TOTAL_PAGES, validatePageNumber } from './qcfPackConfig';
 
-export type MushafLineType = 'surah-header' | 'basmala' | 'text';
+export type MushafLineType = 'surah_name' | 'basmallah' | 'ayah';
 
 export interface MushafPageWord {
+  id: number;
   location: string;
-  word: string;
-  qpcV2: string;
-  qpcV1?: string;
+  surah: number;
+  ayah: number;
+  position: number;
+  char_type_name: 'word' | 'end' | string;
+  /** Raw unmodified QPC V2 glyph codepoint(s) for display only. */
+  code_v2: string;
+  /** Raw unmodified independent QPC Hafs Unicode text for search, copy, and screen readers. */
+  text_qpc_hafs: string;
 }
 
 export interface MushafPageLine {
-  line: number;
-  type: MushafLineType;
-  text?: string;
-  surah?: string;
-  qpcV2?: string;
-  verseRange?: string;
+  page_number: number;
+  line_number: number;
+  line_type: MushafLineType;
+  is_centered: boolean;
+  first_word_id: number | null;
+  last_word_id: number | null;
+  surah_number: number;
+  surah_name?: string | null;
   words?: MushafPageWord[];
 }
 
 export interface MushafPageLayout {
-  page: number;
+  page_number: number;
+  total_lines: number;
+  juz_number: number;
+  surah_number: number;
+  surahs: number[];
   lines: MushafPageLine[];
 }
 
-const SAKINA_PAGE_BASE_URL =
-  'https://raw.githubusercontent.com/msayed-io/sakina/main/public/data/mushaf';
+export interface MushafPageIndexEntry {
+  p: number;
+  s: number;
+  j: number;
+  l: number;
+}
 
 export interface ParsedWordLocation {
   surah: number;
@@ -48,8 +63,7 @@ export function parseWordLocation(location: string): ParsedWordLocation | null {
 }
 
 /**
- * Splits a QCF V2 `qpcV2` string like `"ﱄ ﱅ"` into `{ wordGlyphs: "ﱄ", ayahEndGlyph: "ﱅ" }`.
- * When `qpcV2` has no trailing ayah-end medallion (e.g. `"ﱆﱇ"`), returns `{ wordGlyphs: "ﱆﱇ", ayahEndGlyph: null }`.
+ * Splits a QCF V2 `code_v2` string like `"ﱄ ﱅ"` into `{ wordGlyphs: "ﱄ", ayahEndGlyph: "ﱅ" }`.
  */
 export function splitQcfWordGlyphs(qpcV2: string): {
   wordGlyphs: string;
@@ -76,106 +90,71 @@ export function stripArabicTrailingAyahNumber(word: string): string {
 export function isValidMushafPageLayout(value: unknown): value is MushafPageLayout {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Partial<MushafPageLayout>;
-  if (!Number.isInteger(candidate.page) || !Array.isArray(candidate.lines) || candidate.lines.length === 0) {
+  if (
+    !Number.isInteger(candidate.page_number) ||
+    !Array.isArray(candidate.lines) ||
+    candidate.lines.length === 0
+  ) {
     return false;
   }
   return candidate.lines.some(
     (line) =>
-      line.type === 'text' &&
+      line.line_type === 'ayah' &&
       Array.isArray(line.words) &&
-      line.words.some((w) => typeof w.qpcV2 === 'string' && w.qpcV2.length > 0),
+      line.words.some(
+        (w) =>
+          typeof w.code_v2 === 'string' &&
+          w.code_v2.length > 0 &&
+          typeof w.text_qpc_hafs === 'string' &&
+          w.text_qpc_hafs.length > 0,
+      ),
   );
 }
 
-interface QuranComWord {
-  position?: number;
-  char_type_name?: string;
-  text_uthmani?: string;
-  text?: string;
-  code_v2?: string;
-  line_number?: number;
-}
-
-interface QuranComVerse {
-  verse_key?: string;
-  words?: QuranComWord[];
-}
-
-export function normalizeQuranComPage(
-  pageNumber: number,
-  payload: { verses?: QuranComVerse[] } | null | undefined,
-): MushafPageLayout | null {
-  if (!payload || !Array.isArray(payload.verses) || payload.verses.length === 0) {
-    return null;
-  }
-
-  const linesByNumber = new Map<number, MushafPageWord[]>();
-
-  for (const verse of payload.verses) {
-    const verseKey = verse.verse_key;
-    if (!verseKey || !Array.isArray(verse.words)) continue;
-    const words = verse.words;
-
-    let pendingWord: MushafPageWord | null = null;
-    let pendingLine = 1;
-    let wordOrdinal = 0;
-
-    for (let i = 0; i < words.length; i++) {
-      const w = words[i];
-      const lineNum = Number.isInteger(w.line_number) && (w.line_number as number) > 0
-        ? (w.line_number as number)
-        : pendingLine;
-      const code = typeof w.code_v2 === 'string' ? w.code_v2 : '';
-      const label = typeof w.text_uthmani === 'string' ? w.text_uthmani : w.text ?? '';
-
-      if (w.char_type_name === 'end') {
-        if (pendingWord && code) {
-          pendingWord.qpcV2 = `${pendingWord.qpcV2} ${code}`.trim();
-          pendingWord.word = `${pendingWord.word} ${label}`.trim();
-        }
-        continue;
-      }
-
-      wordOrdinal += 1;
-      const entry: MushafPageWord = {
-        location: `${verseKey}:${wordOrdinal}`,
-        word: label,
-        qpcV2: code,
-      };
-      pendingWord = entry;
-      pendingLine = lineNum;
-
-      const list = linesByNumber.get(lineNum) ?? [];
-      list.push(entry);
-      linesByNumber.set(lineNum, list);
-    }
-  }
-
-  const sortedLineNumbers = Array.from(linesByNumber.keys()).sort((a, b) => a - b);
-  if (sortedLineNumbers.length === 0) return null;
-
-  const lines: MushafPageLine[] = sortedLineNumbers.map((line) => ({
-    line,
-    type: 'text',
-    words: linesByNumber.get(line) ?? [],
-  }));
-
-  return { page: pageNumber, lines };
-}
-
+/**
+ * Self-hosted KFGQPC V2 (1421H print) layout loader.
+ * Loads strictly from `/data/mushaf/page-XXX.json` on our own server (zero external CDN),
+ * cached in memory and by Service Worker for instant offline access after first visit.
+ */
 class MushafLayoutServiceImpl {
   private readonly memoryCache = new Map<number, MushafPageLayout>();
   private readonly inflight = new Map<number, Promise<MushafPageLayout>>();
+  private pageIndexCache: MushafPageIndexEntry[] | null = null;
+  private pageIndexPromise: Promise<MushafPageIndexEntry[]> | null = null;
 
   getCachedPage(pageNumber: number): MushafPageLayout | null {
     return this.memoryCache.get(pageNumber) ?? null;
+  }
+
+  getCachedPageIndex(): MushafPageIndexEntry[] | null {
+    return this.pageIndexCache;
+  }
+
+  async loadPageIndex(): Promise<MushafPageIndexEntry[]> {
+    if (this.pageIndexCache) return this.pageIndexCache;
+    if (this.pageIndexPromise) return this.pageIndexPromise;
+
+    this.pageIndexPromise = fetch('/data/mushaf/page-index.json', {
+      cache: 'default',
+      credentials: 'same-origin',
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as MushafPageIndexEntry[];
+        this.pageIndexCache = data;
+        return data;
+      })
+      .finally(() => {
+        this.pageIndexPromise = null;
+      });
+    return this.pageIndexPromise;
   }
 
   findCachedPageForAyah(surahId: number, ayahNumber: number): number | null {
     const prefix = `${surahId}:${ayahNumber}:`;
     for (const [page, layout] of this.memoryCache.entries()) {
       for (const line of layout.lines) {
-        if (line.type !== 'text' || !line.words) continue;
+        if (line.line_type !== 'ayah' || !line.words) continue;
         if (line.words.some((w) => w.location.startsWith(prefix))) {
           return page;
         }
@@ -184,16 +163,18 @@ class MushafLayoutServiceImpl {
     return null;
   }
 
-  getFirstAyahOnPage(layout: MushafPageLayout, preferredSurah?: number): { surah: number; ayah: number } | null {
+  getFirstAyahOnPage(
+    layout: MushafPageLayout,
+    preferredSurah?: number,
+  ): { surah: number; ayah: number } | null {
     let firstAny: { surah: number; ayah: number } | null = null;
     for (const line of layout.lines) {
-      if (line.type !== 'text' || !line.words) continue;
+      if (line.line_type !== 'ayah' || !line.words) continue;
       for (const w of line.words) {
-        const parsed = parseWordLocation(w.location);
-        if (!parsed) continue;
-        if (!firstAny) firstAny = { surah: parsed.surah, ayah: parsed.ayah };
-        if (preferredSurah !== undefined && parsed.surah === preferredSurah) {
-          return { surah: parsed.surah, ayah: parsed.ayah };
+        if (w.char_type_name === 'end') continue;
+        if (!firstAny) firstAny = { surah: w.surah, ayah: w.ayah };
+        if (preferredSurah !== undefined && w.surah === preferredSurah) {
+          return { surah: w.surah, ayah: w.ayah };
         }
       }
     }
@@ -201,9 +182,10 @@ class MushafLayoutServiceImpl {
   }
 
   hasAyahOnPage(layout: MushafPageLayout, surahId: number, ayahNumber: number): boolean {
-    const prefix = `${surahId}:${ayahNumber}:`;
     return layout.lines.some(
-      (line) => line.type === 'text' && line.words?.some((w) => w.location.startsWith(prefix)),
+      (line) =>
+        line.line_type === 'ayah' &&
+        line.words?.some((w) => w.surah === surahId && w.ayah === ayahNumber),
     );
   }
 
@@ -215,18 +197,24 @@ class MushafLayoutServiceImpl {
     const existing = this.inflight.get(validPage);
     if (existing) return existing;
 
+    const padded = String(validPage).padStart(3, '0');
+    const url = `/data/mushaf/page-${padded}.json`;
+
     const task = (async () => {
       try {
-        const stored = await getMushafPageRecord<MushafPageLayout>(validPage).catch(() => null);
-        if (isValidMushafPageLayout(stored)) {
-          this.memoryCache.set(validPage, stored);
-          return stored;
+        const res = await fetch(url, {
+          cache: 'default',
+          credentials: 'same-origin',
+        });
+        if (!res.ok) {
+          throw new Error(`تعذر تحميل بيانات الصفحة ${validPage} (HTTP ${res.status}).`);
         }
-
-        const fetched = await this.fetchPageFromSources(validPage);
-        this.memoryCache.set(validPage, fetched);
-        void putMushafPageRecord(validPage, fetched).catch(() => {});
-        return fetched;
+        const json: unknown = await res.json();
+        if (!isValidMushafPageLayout(json)) {
+          throw new Error(`بيانات تخطيط الصفحة ${validPage} غير صالحة.`);
+        }
+        this.memoryCache.set(validPage, json);
+        return json;
       } finally {
         this.inflight.delete(validPage);
       }
@@ -257,43 +245,6 @@ class MushafLayoutServiceImpl {
 
   clearMemoryCache(): void {
     this.memoryCache.clear();
-  }
-
-  private async fetchPageFromSources(pageNumber: number): Promise<MushafPageLayout> {
-    const padded = String(pageNumber).padStart(3, '0');
-    const sources: Array<{ url: string; kind: 'sakina' | 'qurancom' }> = [
-      { url: `/api/mushaf-page?page=${pageNumber}`, kind: 'sakina' },
-      { url: `${SAKINA_PAGE_BASE_URL}/page-${padded}.json`, kind: 'sakina' },
-      {
-        url: `https://api.quran.com/api/v4/verses/by_page/${pageNumber}?words=true&word_fields=code_v2,line_number`,
-        kind: 'qurancom',
-      },
-    ];
-
-    let lastErr: unknown = null;
-    for (const src of sources) {
-      try {
-        const res = await fetch(src.url, {
-          cache: 'force-cache',
-          credentials: src.url.startsWith('/') ? 'same-origin' : 'omit',
-        });
-        if (!res.ok) continue;
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('text/html')) continue;
-        const json = await res.json();
-        const layout =
-          src.kind === 'sakina' ? (json as MushafPageLayout) : normalizeQuranComPage(pageNumber, json);
-        if (isValidMushafPageLayout(layout)) {
-          return layout;
-        }
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-
-    throw new Error(
-      `تعذر تحميل بيانات تخطيط خطوط QCF للصفحة ${pageNumber}: ${lastErr instanceof Error ? lastErr.message : 'مصدر غير متاح'}`,
-    );
   }
 }
 

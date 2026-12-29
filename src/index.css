@@ -52,7 +52,15 @@
 .font-uthmani {
   font-family: var(--font-uthmani);
   font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
-  text-rendering: optimizeLegibility;
+  text-rendering: geometricPrecision;
+}
+
+/* Override UA stylesheet `button { text-rendering: auto }` so QPC V2 fonts render pure vector outlines */
+.mushaf-qpc-text,
+.mushaf-qpc-text button,
+.mushaf-qpc-text span {
+  text-rendering: geometricPrecision;
+  font-synthesis: none;
 }
 
 .font-display-kufi {

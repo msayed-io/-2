@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -20,7 +20,6 @@ import {
   resolveCapsuleActiveWordKey,
   resolveCapsuleTransitionMs,
   toArabicIndic,
-  tokenizeUthmaniAyah,
   type CapsuleRect,
   type LiveTrackingSnapshot,
   type LiveWordMatchStatus,
@@ -28,12 +27,23 @@ import {
   type WordFeedbackItem,
 } from '../engine';
 import {
-  parseWordLocation,
-  splitQcfWordGlyphs,
-  stripArabicTrailingAyahNumber,
+  MushafLayoutService,
   type MushafPageLayout,
+  type MushafPageWord,
 } from '../services/MushafLayoutService';
-import { QCF_TOTAL_PAGES } from '../services/qcfPackConfig';
+import { QcfFontStorage } from '../services/QcfFontStorage';
+import { computeMushafPageFit, type MushafFitResult } from '../services/mushafFit';
+import {
+  computeConstrainedDragOffset,
+  computePagerVisualState,
+  decidePagerSettle,
+  estimatePointerVelocity,
+  PAGER_CANCEL_EASING,
+  PAGER_SETTLE_EASING,
+  resolveDragAxis,
+  resolveRtlDirection,
+} from '../services/mushafPager';
+import { fontId, QCF_TOTAL_PAGES } from '../services/qcfPackConfig';
 
 interface MushafCapsuleStageProps {
   chapter: ChapterMeta | null;
@@ -45,7 +55,6 @@ interface MushafCapsuleStageProps {
   qcfPageLayout: MushafPageLayout | null;
   qcfLayoutLoading: boolean;
   verses: AyahVerse[];
-  versesLoading: boolean;
   selectedAyah: number;
   totalVersesCount: number;
   listening: boolean;
@@ -71,105 +80,81 @@ interface MushafCapsuleStageProps {
   onSkipToNextAyah: (nextAyah: number) => void;
   onRetryFromWord: (ayah: number, wordIndex: number) => void;
   onOpenRules: () => void;
-  onOpenFontManager: () => void;
 }
 
-const BISMILLAH_UTHMANI = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ';
+const BISMILLAH_QPC_HAFS = 'بِسۡمِ ٱللَّهِ ٱلرَّحۡمَٰنِ ٱلرَّحِيمِ';
+const REF_MEASURE_SIZE_PX = 100;
 
-function AyahMarkerButton({
-  surah,
-  ayah,
-  isActiveSurah = true,
-  glyph,
-  audioState,
-  onToggle,
-}: {
-  surah: number;
-  ayah: number;
-  isActiveSurah?: boolean;
-  glyph?: string;
-  audioState: 'idle' | 'loading' | 'playing';
-  onToggle: () => void;
-}) {
-  const isActive = audioState === 'playing' || audioState === 'loading';
-  const testId = isActiveSurah ? `ayah-audio-btn-${ayah}` : `ayah-audio-btn-${surah}-${ayah}`;
+function measureLineWidths(
+  layout: MushafPageLayout,
+  fontFamily: string,
+): { widths: number[]; gaps: number[] } {
+  const widths: number[] = [];
+  const gaps: number[] = [];
 
-  return (
-    <button
-      type="button"
-      data-testid={testId}
-      data-ayah-btn={ayah}
-      data-audio-state={audioState}
-      onClick={(e) => {
-        e.stopPropagation();
-        onToggle();
-      }}
-      aria-label={
-        isActive
-          ? `إيقاف تلاوة الآية ${ayah}`
-          : `الاستماع إلى الآية ${ayah}`
-      }
-      title={isActive ? 'إيقاف تلاوة الآية' : 'اضغط للاستماع إلى الآية'}
-      className={`group relative mx-1 inline-flex cursor-pointer items-center justify-center align-middle transition-transform focus-visible:outline-2 focus-visible:outline-[#63b3ff] ${
-        isActive
-          ? 'h-7 w-7 rounded-full border border-[#8C5A2B]/65 bg-[#8C5A2B]/14 text-[#8C5A2B] dark:border-[#D4B483]/70 dark:bg-[#D4B483]/18 dark:text-[#D4B483]'
-          : 'rounded-full text-[#8C5A2B] hover:scale-105 hover:text-[#6B421D] dark:text-[#D4B483] dark:hover:text-[#F3DFBC]'
-      }`}
-    >
-      {isActive ? (
-        <>
-          <span
-            aria-hidden="true"
-            className={`absolute inset-0 rounded-full border border-current ${
-              audioState === 'loading' ? 'animate-ping opacity-40' : 'animate-pulse opacity-35'
-            }`}
-          />
-          <Square className="relative z-10 h-2.5 w-2.5 fill-current" aria-hidden="true" />
-        </>
-      ) : glyph ? (
-        <span className="inline-block select-none font-inherit leading-none">
-          {glyph}
-        </span>
-      ) : (
-        <svg
-          width="28"
-          height="28"
-          viewBox="0 0 36 36"
-          className="inline-block"
-          aria-hidden="true"
-        >
-          <circle
-            cx="18"
-            cy="18"
-            r="14.5"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.25"
-          />
-          <circle
-            cx="18"
-            cy="18"
-            r="11.5"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="0.65"
-            strokeDasharray="1.5 2"
-          />
-          <text
-            x="18"
-            y="22.5"
-            textAnchor="middle"
-            fontSize="12.5"
-            fontFamily="IBM Plex Sans Arabic, sans-serif"
-            fontWeight="600"
-            fill="currentColor"
-          >
-            {toArabicIndic(ayah)}
-          </text>
-        </svg>
-      )}
-    </button>
-  );
+  if (typeof document === 'undefined') {
+    return { widths, gaps };
+  }
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { widths, gaps };
+
+  ctx.font = `${REF_MEASURE_SIZE_PX}px "${fontFamily}"`;
+
+  for (const line of layout.lines) {
+    if (line.line_type !== 'ayah' || !line.words || line.words.length === 0) continue;
+    let totalW = 0;
+    for (const w of line.words) {
+      totalW += ctx.measureText(w.code_v2).width;
+    }
+    widths.push(totalW);
+    gaps.push(Math.max(0, line.words.length - 1));
+  }
+  return { widths, gaps };
+}
+
+function computePageFitForLayout(
+  layout: MushafPageLayout | null,
+  fontFamily: string | null,
+  pageNumber: number,
+  containerWidth: number,
+  containerHeight: number,
+): MushafFitResult {
+  if (!layout || !fontFamily || layout.page_number !== pageNumber) {
+    return computeMushafPageFit({
+      containerWidth,
+      containerHeight,
+      totalLines: pageNumber <= 2 ? 8 : 15,
+      lineWidthsAtRefPx: [],
+      lineGapCounts: [],
+      maxFontSizePx: 46,
+    });
+  }
+  const { widths, gaps } = measureLineWidths(layout, fontFamily);
+  const hasCenteredAyah = layout.lines.some((l) => l.line_type === 'ayah' && l.is_centered);
+  return computeMushafPageFit({
+    containerWidth,
+    containerHeight,
+    totalLines: layout.total_lines,
+    lineWidthsAtRefPx: widths,
+    lineGapCounts: gaps,
+    referenceFontSizePx: REF_MEASURE_SIZE_PX,
+    minWordGapEm: hasCenteredAyah ? 0.14 : 0.08,
+    maxFontSizePx: 46,
+  });
+}
+
+interface GestureRefState {
+  active: boolean;
+  pointerId: number | null;
+  startX: number;
+  startY: number;
+  axis: 'pending' | 'horizontal' | 'vertical';
+  width: number;
+  samples: Array<{ x: number; t: number }>;
+  offsetPx: number;
+  peekPage: number | null;
 }
 
 export function MushafCapsuleStage({
@@ -177,12 +162,9 @@ export function MushafCapsuleStage({
   mushafPage,
   qcfFontFamily,
   qcfFontLoaded,
-  qcfFontLoading,
   qcfFontError,
   qcfPageLayout,
-  qcfLayoutLoading,
   verses,
-  versesLoading,
   selectedAyah,
   totalVersesCount,
   listening,
@@ -208,28 +190,217 @@ export function MushafCapsuleStage({
   onSkipToNextAyah,
   onRetryFromWord,
   onOpenRules,
-  onOpenFontManager,
 }: MushafCapsuleStageProps) {
-  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const activePaneRef = useRef<HTMLDivElement | null>(null);
+  const neighborPaneRef = useRef<HTMLDivElement | null>(null);
+  const neighborDimRef = useRef<HTMLDivElement | null>(null);
+  const edgeShadowRef = useRef<HTMLDivElement | null>(null);
+  const pageBlockRef = useRef<HTMLDivElement | null>(null);
   const wordRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const glyphRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
   const prevRectRef = useRef<CapsuleRect | null>(null);
-  const lastScrolledLineRef = useRef<number | null>(null);
-  const pendingPageScrollRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
   const awaitAutoSurfaceRef = useRef<boolean>(false);
+  const suppressClickRef = useRef<boolean>(false);
+  const settleTimerRef = useRef<number | null>(null);
+  const pendingCommitPageRef = useRef<number | null>(null);
+  const rafDragRef = useRef<number>(0);
 
+  const gestureRef = useRef<GestureRefState>({
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    axis: 'pending',
+    width: 360,
+    samples: [],
+    offsetPx: 0,
+    peekPage: null,
+  });
+
+  const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({
+    w: 340,
+    h: 600,
+  });
+  const [viewportWidth, setViewportWidth] = useState<number>(360);
   const [capsuleRect, setCapsuleRect] = useState<CapsuleRect | null>(null);
-  const [ghostRect, setGhostRect] = useState<CapsuleRect | null>(null);
   const [activePopoverKey, setActivePopoverKey] = useState<string | null>(null);
+  const [peekPage, setPeekPage] = useState<number | null>(null);
+  const [isDraggingUI, setIsDraggingUI] = useState<boolean>(false);
 
-  const tokenizedVerses = useMemo(() => {
-    return verses.map((v) => ({
-      verse: v,
-      parsed: tokenizeUthmaniAyah(v.text),
-    }));
-  }, [verses]);
+  // Strict rule: never render glyphs before the exact page QPC V2 font is fully loaded.
+  const canRenderPage = Boolean(
+    qcfFontLoaded &&
+      qcfFontFamily &&
+      qcfPageLayout &&
+      qcfPageLayout.page_number === mushafPage,
+  );
+
+  // Measure viewport slot size cleanly
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const box = el.getBoundingClientRect();
+      const fullW = Math.max(200, Math.floor(box.width));
+      // Subtract exact 10px horizontal side margins defined by spec
+      const innerW = Math.max(120, Math.floor(box.width - 20));
+      const innerH = Math.max(180, Math.floor(box.height));
+      setViewportWidth((prev) => (prev === fullW ? prev : fullW));
+      setContainerSize((prev) =>
+        prev.w === innerW && prev.h === innerH ? prev : { w: innerW, h: innerH },
+      );
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Measure exact rendered glyph widths in the loaded QPC V2 font -> compute ONE uniform font-size
+  const fit = useMemo(() => {
+    if (!canRenderPage) {
+      return computePageFitForLayout(null, null, mushafPage, containerSize.w, containerSize.h);
+    }
+    return computePageFitForLayout(
+      qcfPageLayout,
+      qcfFontFamily,
+      mushafPage,
+      containerSize.w,
+      containerSize.h,
+    );
+  }, [canRenderPage, containerSize.h, containerSize.w, mushafPage, qcfFontFamily, qcfPageLayout]);
+
+  // Resolve adjacent peeking page synchronously from already-prefetched ±2 cache
+  const neighborBundle = useMemo(() => {
+    if (peekPage === null || peekPage < 1 || peekPage > QCF_TOTAL_PAGES) return null;
+    const layout = MushafLayoutService.getCachedPage(peekPage);
+    const loaded = QcfFontStorage.isPageFontLoaded(peekPage);
+    const family = loaded ? fontId(peekPage) : null;
+    if (!layout || !loaded || !family || layout.page_number !== peekPage) return null;
+    const neighborFit = computePageFitForLayout(
+      layout,
+      family,
+      peekPage,
+      containerSize.w,
+      containerSize.h,
+    );
+    return { page: peekPage, layout, family, fit: neighborFit };
+  }, [containerSize.h, containerSize.w, peekPage]);
+
+  // Direct GPU layer style writer — zero React re-renders during drag!
+  const applyVisualTransform = useCallback(
+    (offsetPx: number, width: number, transition?: { durationMs: number; easing: string } | null) => {
+      const activeEl = activePaneRef.current;
+      const neighborEl = neighborPaneRef.current;
+      const dimEl = neighborDimRef.current;
+      const shadowEl = edgeShadowRef.current;
+      const visual = computePagerVisualState(offsetPx, width, mushafPage, QCF_TOTAL_PAGES);
+
+      const tStyle = transition
+        ? `transform ${transition.durationMs}ms ${transition.easing}`
+        : 'none';
+      const oStyle = transition
+        ? `opacity ${transition.durationMs}ms ${transition.easing}`
+        : 'none';
+
+      if (activeEl) {
+        activeEl.style.transition = tStyle;
+        activeEl.style.transform = `translate3d(${visual.activeTranslateX.toFixed(2)}px, 0, 0)`;
+      }
+
+      if (neighborEl) {
+        neighborEl.style.transition = tStyle;
+        if (visual.direction) {
+          neighborEl.style.transform = `translate3d(${visual.neighborTranslateX.toFixed(2)}px, 0, 0) scale(${visual.neighborScale.toFixed(4)})`;
+          neighborEl.style.visibility = 'visible';
+        } else {
+          neighborEl.style.visibility = 'hidden';
+        }
+      }
+
+      if (dimEl) {
+        dimEl.style.transition = oStyle;
+        dimEl.style.opacity = visual.direction ? visual.neighborDimOpacity.toFixed(3) : '0';
+      }
+
+      if (shadowEl) {
+        shadowEl.style.transition = oStyle;
+        shadowEl.style.opacity = visual.edgeShadowOpacity.toFixed(3);
+        if (visual.shadowSide === 'left') {
+          shadowEl.style.left = '-42px';
+          shadowEl.style.right = 'auto';
+          shadowEl.style.background =
+            'linear-gradient(to left, rgba(0,0,0,0.82) 0%, rgba(0,0,0,0.36) 45%, rgba(0,0,0,0) 100%)';
+          shadowEl.style.borderRight = '1px solid rgba(255,255,255,0.08)';
+          shadowEl.style.borderLeft = '0';
+        } else if (visual.shadowSide === 'right') {
+          shadowEl.style.right = '-42px';
+          shadowEl.style.left = 'auto';
+          shadowEl.style.background =
+            'linear-gradient(to right, rgba(0,0,0,0.82) 0%, rgba(0,0,0,0.36) 45%, rgba(0,0,0,0) 100%)';
+          shadowEl.style.borderLeft = '1px solid rgba(255,255,255,0.08)';
+          shadowEl.style.borderRight = '0';
+        }
+      }
+    },
+    [mushafPage],
+  );
+
+  // Immediately reset layers with zero flash once committed page becomes active
+  useLayoutEffect(() => {
+    if (pendingCommitPageRef.current !== null && mushafPage === pendingCommitPageRef.current) {
+      pendingCommitPageRef.current = null;
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+      if (activePaneRef.current) {
+        activePaneRef.current.style.transition = 'none';
+        activePaneRef.current.style.transform = 'translate3d(0px, 0, 0)';
+      }
+      if (neighborPaneRef.current) {
+        neighborPaneRef.current.style.transition = 'none';
+        neighborPaneRef.current.style.visibility = 'hidden';
+      }
+      if (edgeShadowRef.current) {
+        edgeShadowRef.current.style.transition = 'none';
+        edgeShadowRef.current.style.opacity = '0';
+      }
+      if (neighborDimRef.current) {
+        neighborDimRef.current.style.transition = 'none';
+        neighborDimRef.current.style.opacity = '0';
+      }
+      setPeekPage(null);
+      setIsDraggingUI(false);
+    }
+  }, [mushafPage]);
+
+  // Keep layers aligned at rest if page changes via keyboard / Surah Index
+  useEffect(() => {
+    if (pendingCommitPageRef.current === null && !gestureRef.current.active) {
+      if (activePaneRef.current) {
+        activePaneRef.current.style.transition = 'none';
+        activePaneRef.current.style.transform = 'translate3d(0px, 0, 0)';
+      }
+      if (edgeShadowRef.current) {
+        edgeShadowRef.current.style.opacity = '0';
+      }
+      setPeekPage(null);
+      setIsDraggingUI(false);
+    }
+  }, [mushafPage]);
+
+  // Clean up timers on unmount
+  useEffect(() => {
+    return () => {
+      if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
+      if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+      if (rafDragRef.current) window.cancelAnimationFrame(rafDragRef.current);
+    };
+  }, []);
 
   const activeWordKey = useMemo(() => {
     return resolveCapsuleActiveWordKey({ tracking, verses, selectedAyah });
@@ -237,128 +408,81 @@ export function MushafCapsuleStage({
 
   const subwordProgress = tracking?.subwordProgress ?? (listening ? 0.14 : 1);
   const liveCommitted = tracking?.committedWords ?? {};
-  const renderQcfMode = Boolean(qcfFontLoaded && qcfFontFamily && qcfPageLayout);
 
-  const updateCapsulePosition = useMemo(() => {
-    return () => {
-      const sheet = sheetRef.current;
-      if (!sheet || !activeWordKey) {
-        setCapsuleRect(null);
-        return;
+  const updateCapsulePosition = useCallback(() => {
+    const block = pageBlockRef.current;
+    if (!block || !activeWordKey || !canRenderPage || !listening) {
+      setCapsuleRect(null);
+      return;
+    }
+    const targetEl = wordRefs.current.get(activeWordKey);
+    if (!targetEl) {
+      setCapsuleRect(null);
+      return;
+    }
+
+    const blockBox = block.getBoundingClientRect();
+    const wordBox = targetEl.getBoundingClientRect();
+    const glyphEl = glyphRefs.current.get(activeWordKey);
+    let glyphBox: { left: number; top: number; width: number; height: number } | null = null;
+    if (glyphEl) {
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(glyphEl);
+        const rangeBox = range.getBoundingClientRect();
+        glyphBox =
+          rangeBox.width > 0 && rangeBox.height > 0 ? rangeBox : glyphEl.getBoundingClientRect();
+      } catch {
+        glyphBox = glyphEl.getBoundingClientRect();
       }
-      const targetEl = wordRefs.current.get(activeWordKey);
-      if (!targetEl) {
-        setCapsuleRect(null);
-        return;
-      }
+    }
 
-      const sheetBox = sheet.getBoundingClientRect();
-      const wordBox = targetEl.getBoundingClientRect();
-      const glyphEl = glyphRefs.current.get(activeWordKey);
-      let glyphBox: { left: number; top: number; width: number; height: number } | null = null;
-      if (glyphEl) {
-        try {
-          const range = document.createRange();
-          range.selectNodeContents(glyphEl);
-          const rangeBox = range.getBoundingClientRect();
-          if (rangeBox.width > 0 && rangeBox.height > 0) {
-            glyphBox = rangeBox;
-          } else {
-            glyphBox = glyphEl.getBoundingClientRect();
-          }
-        } catch {
-          glyphBox = glyphEl.getBoundingClientRect();
-        }
-      }
+    const placement = computeOpticalCapsuleRect({
+      container: {
+        left: blockBox.left,
+        top: blockBox.top,
+        scrollLeft: 0,
+        scrollTop: 0,
+      },
+      wordBox,
+      glyphBox,
+      fontSizePx: fit.fontSizePx,
+      prevRect: prevRectRef.current,
+      renderMode: 'qpcV2',
+    });
 
-      const fontSizePx = Number.parseFloat(window.getComputedStyle(targetEl).fontSize) || 34;
-      const placement = computeOpticalCapsuleRect({
-        container: {
-          left: sheetBox.left,
-          top: sheetBox.top,
-          scrollLeft: sheet.scrollLeft,
-          scrollTop: sheet.scrollTop,
-        },
-        wordBox,
-        glyphBox,
-        fontSizePx,
-        prevRect: prevRectRef.current,
-        renderMode: renderQcfMode ? 'qpcV2' : 'uthmani-fallback',
-      });
-
-      if (!placement.rect) return;
-
-      if (placement.isLineWrap && placement.ghostRect) {
-        setGhostRect(placement.ghostRect);
-        window.setTimeout(() => {
-          setGhostRect(null);
-        }, 220);
-      }
-
-      prevRectRef.current = placement.rect;
-      setCapsuleRect(placement.rect);
-
-      if (
-        pendingPageScrollRef.current === mushafPage &&
-        !versesLoading &&
-        !qcfFontLoading &&
-        !qcfLayoutLoading
-      ) {
-        if (renderQcfMode) {
-          pendingPageScrollRef.current = null;
-        } else if (selectedAyah > 1 && activeWordKey === `${selectedAyah}:0`) {
-          pendingPageScrollRef.current = null;
-          targetEl.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
-        }
-      }
-
-      if (
-        listening &&
-        placement.quantizedLine !== null &&
-        lastScrolledLineRef.current !== placement.quantizedLine
-      ) {
-        lastScrolledLineRef.current = placement.quantizedLine;
-        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-      }
-    };
-  }, [
-    activeWordKey,
-    listening,
-    mushafPage,
-    qcfFontLoading,
-    qcfLayoutLoading,
-    renderQcfMode,
-    selectedAyah,
-    versesLoading,
-  ]);
-
-  useEffect(() => {
-    pendingPageScrollRef.current = mushafPage;
-  }, [mushafPage]);
+    if (!placement.rect) return;
+    prevRectRef.current = placement.rect;
+    setCapsuleRect(placement.rect);
+  }, [activeWordKey, canRenderPage, fit.fontSizePx, listening]);
 
   useLayoutEffect(() => {
     updateCapsulePosition();
-  }, [updateCapsulePosition, tokenizedVerses, hifdhMode, qcfFontLoaded, qcfFontFamily, qcfPageLayout]);
+  }, [updateCapsulePosition, fit.fontSizePx, fit.lineHeightPx, qcfPageLayout, hifdhMode]);
 
-  useEffect(() => {
-    const sheet = sheetRef.current;
-    if (!sheet) return;
-    const ro = new ResizeObserver(() => {
-      updateCapsulePosition();
+  // Copy handler: always copy independent QPC Hafs text, NEVER raw PUA display glyphs!
+  const handleCopy = useCallback((e: React.ClipboardEvent<HTMLDivElement>) => {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+    const block = pageBlockRef.current;
+    if (!block) return;
+
+    const range = sel.getRangeAt(0);
+    const buttons = block.querySelectorAll<HTMLElement>('[data-qpc-hafs]');
+    const picked: string[] = [];
+    buttons.forEach((btn) => {
+      if (range.intersectsNode(btn)) {
+        const txt = btn.getAttribute('data-qpc-hafs');
+        if (txt) picked.push(txt);
+      }
     });
-    ro.observe(sheet);
-    let active = true;
-    if (document.fonts?.ready) {
-      void document.fonts.ready.then(() => {
-        if (active) updateCapsulePosition();
-      });
+    if (picked.length > 0) {
+      e.preventDefault();
+      e.clipboardData.setData('text/plain', picked.join(' '));
     }
-    return () => {
-      active = false;
-      ro.disconnect();
-    };
-  }, [updateCapsulePosition]);
+  }, []);
 
+  // Post-take review surface (unchanged behavior)
   useEffect(() => {
     if (listening) {
       awaitAutoSurfaceRef.current = true;
@@ -367,576 +491,607 @@ export function MushafCapsuleStage({
     }
     if (awaitAutoSurfaceRef.current && masterySummary && masterySummary.weakSpots.length > 0) {
       awaitAutoSurfaceRef.current = false;
-      // In Hifdh mode, the dedicated HifdhSummaryCard owns post-take review cleanly
-      // without overlapping popovers.
       if (hifdhMode) return;
-      const first = masterySummary.weakSpots.find((ws) =>
-        verses.some((v) => v.ayah === ws.ayah),
-      ) ?? masterySummary.weakSpots[0];
+      const first =
+        masterySummary.weakSpots.find((ws) => verses.some((v) => v.ayah === ws.ayah)) ??
+        masterySummary.weakSpots[0];
       if (first) {
         setActivePopoverKey(first.wordKey);
-        const el = wordRefs.current.get(first.wordKey);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-        }
       }
     }
   }, [hifdhMode, listening, masterySummary, verses]);
 
-  const cancelLongPress = () => {
+  const cancelLongPress = useCallback(() => {
     if (longPressTimerRef.current !== null) {
       window.clearTimeout(longPressTimerRef.current);
       longPressTimerRef.current = null;
     }
+  }, []);
+
+  // Real-time Pointer-driven RTL Mushaf Page-Turner (supports touch swipe + desktop mouse drag)
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (listening || activePopoverKey || pendingCommitPageRef.current !== null) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+
+    const g = gestureRef.current;
+    g.active = true;
+    g.pointerId = e.pointerId;
+    g.startX = e.clientX;
+    g.startY = e.clientY;
+    g.axis = 'pending';
+    g.width = viewportWidth;
+    g.samples = [{ x: e.clientX, t: e.timeStamp }];
+    g.offsetPx = 0;
+    g.peekPage = null;
+    suppressClickRef.current = false;
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = gestureRef.current;
+    if (!g.active || g.pointerId !== e.pointerId) return;
+
+    const rawDx = e.clientX - g.startX;
+    const rawDy = e.clientY - g.startY;
+
+    if (g.axis === 'pending') {
+      const axis = resolveDragAxis(rawDx, rawDy);
+      if (axis === 'pending') return;
+      if (axis === 'vertical') {
+        g.active = false;
+        g.pointerId = null;
+        return;
+      }
+      g.axis = 'horizontal';
+      suppressClickRef.current = true;
+      cancelLongPress();
+      setIsDraggingUI(true);
+      try {
+        viewportRef.current?.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture not available
+      }
+    }
+
+    const offsetPx = computeConstrainedDragOffset(rawDx, g.width, mushafPage, QCF_TOTAL_PAGES);
+    g.offsetPx = offsetPx;
+    g.samples.push({ x: e.clientX, t: e.timeStamp });
+    if (g.samples.length > 8) g.samples.shift();
+
+    const dir = resolveRtlDirection(offsetPx);
+    const nextPeek =
+      dir === 'next' && mushafPage < QCF_TOTAL_PAGES
+        ? mushafPage + 1
+        : dir === 'prev' && mushafPage > 1
+          ? mushafPage - 1
+          : null;
+
+    if (nextPeek !== g.peekPage) {
+      g.peekPage = nextPeek;
+      setPeekPage(nextPeek);
+    }
+
+    if (!rafDragRef.current) {
+      rafDragRef.current = window.requestAnimationFrame(() => {
+        rafDragRef.current = 0;
+        applyVisualTransform(gestureRef.current.offsetPx, gestureRef.current.width, null);
+      });
+    }
+  };
+
+  const finishPointerDrag = (e: React.PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const g = gestureRef.current;
+    if (!g.active || g.pointerId !== e.pointerId) return;
+
+    const wasHorizontal = g.axis === 'horizontal';
+    const capturedId = g.pointerId;
+    const offsetPx = g.offsetPx;
+    const width = g.width;
+    const velocity = cancelled ? 0 : estimatePointerVelocity(g.samples);
+
+    g.active = false;
+    g.pointerId = null;
+    g.axis = 'pending';
+    g.samples = [];
+
+    if (!wasHorizontal) return;
+
+    try {
+      if (viewportRef.current?.hasPointerCapture(capturedId)) {
+        viewportRef.current.releasePointerCapture(capturedId);
+      }
+    } catch {
+      // Ignore
+    }
+
+    if (rafDragRef.current) {
+      window.cancelAnimationFrame(rafDragRef.current);
+      rafDragRef.current = 0;
+    }
+
+    const decision = decidePagerSettle({
+      dx: cancelled ? 0 : offsetPx,
+      width,
+      velocityPxPerMs: velocity,
+      currentPage: mushafPage,
+      totalPages: QCF_TOTAL_PAGES,
+    });
+
+    const easing = decision.commit ? PAGER_SETTLE_EASING : PAGER_CANCEL_EASING;
+    applyVisualTransform(decision.settleOffsetPx, width, {
+      durationMs: decision.durationMs,
+      easing,
+    });
+
+    if (decision.commit) {
+      pendingCommitPageRef.current = decision.targetPage;
+      settleTimerRef.current = window.setTimeout(() => {
+        settleTimerRef.current = null;
+        onSelectPage(decision.targetPage);
+      }, decision.durationMs);
+    } else {
+      settleTimerRef.current = window.setTimeout(() => {
+        settleTimerRef.current = null;
+        if (activePaneRef.current) {
+          activePaneRef.current.style.transition = 'none';
+          activePaneRef.current.style.transform = 'translate3d(0px, 0, 0)';
+        }
+        if (neighborPaneRef.current) {
+          neighborPaneRef.current.style.transition = 'none';
+          neighborPaneRef.current.style.visibility = 'hidden';
+        }
+        if (edgeShadowRef.current) {
+          edgeShadowRef.current.style.opacity = '0';
+        }
+        setPeekPage(null);
+        setIsDraggingUI(false);
+      }, decision.durationMs);
+    }
+
+    // Clear click suppression after synthetic click dispatch turn
+    window.setTimeout(() => {
+      suppressClickRef.current = false;
+    }, 60);
   };
 
   const activeFeedbackItem = activePopoverKey ? wordFeedbackByKey[activePopoverKey] : null;
   const liveStatusOfPopover = activePopoverKey ? liveCommitted[activePopoverKey] : undefined;
 
-  return (
-    <div
-      ref={sheetRef}
-      data-testid="mushaf-sheet"
-      className="no-scrollbar relative mx-auto h-full w-full overflow-y-auto px-5 pt-20 pb-36 sm:px-10 sm:pt-22 sm:pb-40"
-    >
-      {/* Ghost Capsule Trail on Line Wrap */}
-      {ghostRect && (
-        <div
-          aria-hidden="true"
-          className="ayah-capsule-ghost opacity-0"
-          style={{
-            width: `${ghostRect.w}px`,
-            height: `${ghostRect.h}px`,
-            transform: `translate3d(${ghostRect.x}px, ${ghostRect.y}px, 0) scale(0.94)`,
-          }}
-        />
-      )}
+  const renderWordToken = (w: MushafPageWord, interactive: boolean) => {
+    const isEndMarker = w.char_type_name === 'end';
+    const isActiveSurah = !chapter || w.surah === chapter.id;
+    const wordIndex = w.position - 1;
+    const wKey = interactive && isActiveSurah && !isEndMarker ? `${w.ayah}:${wordIndex}` : null;
+    const audioKey = `${w.surah}:${w.ayah}`;
+    const isAudioActive =
+      interactive && (playingAyahKey === audioKey || loadingAyahKey === audioKey);
 
-      {/* Smooth Frosted-Glass Word-Tracking Capsule (velocity calibrated & optically centered) */}
-      {capsuleRect && (
-        <div
-          data-testid="ayah-glass-capsule"
-          data-active-word={activeWordKey ?? ''}
+    if (isEndMarker) {
+      return (
+        <button
+          key={`end-${w.id}`}
+          type="button"
+          tabIndex={interactive ? 0 : -1}
+          data-word-key={interactive ? w.location : undefined}
+          data-qpc-hafs={interactive ? w.text_qpc_hafs : undefined}
+          data-testid={
+            interactive
+              ? isActiveSurah
+                ? `ayah-audio-btn-${w.ayah}`
+                : `ayah-audio-btn-${w.surah}-${w.ayah}`
+              : undefined
+          }
+          data-audio-state={
+            interactive
+              ? playingAyahKey === audioKey
+                ? 'playing'
+                : loadingAyahKey === audioKey
+                  ? 'loading'
+                  : 'idle'
+              : undefined
+          }
+          onClick={(e) => {
+            if (!interactive || suppressClickRef.current) {
+              e.preventDefault();
+              return;
+            }
+            e.stopPropagation();
+            onToggleAyahAudio(w.surah, w.ayah);
+          }}
+          aria-label={
+            isAudioActive
+              ? `إيقاف تلاوة الآية ${toArabicIndic(w.ayah)}`
+              : `الآية ${toArabicIndic(w.ayah)} — اضغط للاستماع`
+          }
+          className={`mushaf-glyph-btn inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap border-0 bg-transparent p-0 align-baseline leading-none focus-visible:outline-1 focus-visible:outline-white/60 ${
+            isAudioActive ? 'text-[#D4B483]' : 'text-white'
+          }`}
+        >
+          <span aria-hidden="true" className="leading-none">
+            {w.code_v2}
+          </span>
+        </button>
+      );
+    }
+
+    const fb = wKey ? wordFeedbackByKey[wKey] : undefined;
+    const liveStatus: LiveWordMatchStatus | undefined = wKey ? liveCommitted[wKey] : undefined;
+    const effectiveStatus: LiveWordMatchStatus | undefined = fb
+      ? fb.status
+      : liveStatus === 'matched'
+        ? 'matched'
+        : undefined;
+
+    const isFirstWordAnchor = wordIndex === 0;
+    const isHinted = wKey ? hintedKeys.has(wKey) : false;
+    const isRevealedByRecite = wKey
+      ? listening
+        ? revealedKeys.has(wKey) || liveStatus === 'matched'
+        : revealedKeys.has(wKey) || liveStatus === 'matched' || Boolean(fb)
+      : false;
+    const isMasked =
+      Boolean(wKey) &&
+      isActiveSurah &&
+      hifdhMode &&
+      !isRevealedByRecite &&
+      !isHinted &&
+      (!isFirstWordAnchor || hiddenAnchorAyahs.has(w.ayah));
+    const isPausePrompt = Boolean(wKey) && hifdhMode && isMasked && pausePromptWordKey === wKey;
+
+    let toneClass = 'text-white';
+    if (isMasked) {
+      toneClass = isPausePrompt ? 'hifdh-mask-pill hifdh-pause-prompt' : 'hifdh-mask-pill';
+    } else if (isHinted && (!fb || fb.status === 'matched')) {
+      toneClass =
+        'text-[#93C5FD] underline decoration-[#60A5FA]/70 decoration-2 underline-offset-[6px]';
+    } else if (effectiveStatus === 'matched') {
+      toneClass = 'text-[#86EFAC]';
+    } else if (effectiveStatus === 'warning') {
+      toneClass =
+        'text-[#FCD34D] underline decoration-[#FBBF24] decoration-wavy decoration-1 underline-offset-[6px]';
+    } else if (effectiveStatus === 'missed') {
+      toneClass =
+        'text-[#FCA5A5] underline decoration-[#F87171] decoration-1 underline-offset-[6px]';
+    }
+
+    return (
+      <button
+        key={`w-${w.id}`}
+        type="button"
+        tabIndex={interactive ? 0 : -1}
+        ref={
+          interactive
+            ? (el) => {
+                if (!wKey) return;
+                if (el) wordRefs.current.set(wKey, el);
+                else wordRefs.current.delete(wKey);
+              }
+            : undefined
+        }
+        data-word-key={interactive ? (wKey ?? w.location) : undefined}
+        data-qcf-glyph="true"
+        data-qpc-hafs={interactive ? w.text_qpc_hafs : undefined}
+        data-masked={isMasked ? 'true' : 'false'}
+        data-hinted={isHinted ? 'true' : 'false'}
+        data-status={effectiveStatus ?? 'none'}
+        data-pause-prompt={isPausePrompt ? 'true' : 'false'}
+        onPointerDown={
+          interactive
+            ? () => {
+                longPressFiredRef.current = false;
+                cancelLongPress();
+                if (hifdhMode && isFirstWordAnchor && isActiveSurah) {
+                  longPressTimerRef.current = window.setTimeout(() => {
+                    longPressFiredRef.current = true;
+                    onToggleAnchorHidden(w.ayah);
+                  }, 500);
+                  return;
+                }
+                longPressTimerRef.current = window.setTimeout(() => {
+                  longPressFiredRef.current = true;
+                  onPlayAyahAudio(w.surah, w.ayah);
+                }, 480);
+              }
+            : undefined
+        }
+        onPointerUp={interactive ? cancelLongPress : undefined}
+        onPointerLeave={interactive ? cancelLongPress : undefined}
+        onPointerCancel={interactive ? cancelLongPress : undefined}
+        onClick={
+          interactive
+            ? () => {
+                if (suppressClickRef.current) return;
+                if (longPressFiredRef.current) {
+                  longPressFiredRef.current = false;
+                  return;
+                }
+                if (!isActiveSurah) {
+                  onSelectSurahAyah(w.surah, w.ayah, wordIndex);
+                  return;
+                }
+                if (wKey && isMasked) {
+                  onPeekWord(wKey);
+                  return;
+                }
+                if (wKey && fb) {
+                  setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
+                  return;
+                }
+                if (wKey && liveStatus && liveStatus !== 'matched') {
+                  setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
+                  return;
+                }
+                onSelectAyah(w.ayah);
+                onSelectManualWord(w.ayah, wordIndex);
+              }
+            : undefined
+        }
+        aria-label={
+          isMasked
+            ? `كلمة مخفية — الآية ${toArabicIndic(w.ayah)}`
+            : isHinted
+              ? `${w.text_qpc_hafs} — تلميح`
+              : effectiveStatus === 'matched'
+                ? `${w.text_qpc_hafs} — متطابقة`
+                : effectiveStatus === 'warning'
+                  ? `${w.text_qpc_hafs} — تنبيه تجويد`
+                  : effectiveStatus === 'missed'
+                    ? `${w.text_qpc_hafs} — موضع للمراجعة`
+                    : w.text_qpc_hafs
+        }
+        className={`mushaf-glyph-btn relative inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap border-0 bg-transparent p-0 align-baseline leading-none focus-visible:outline-1 focus-visible:outline-white/60 ${toneClass}`}
+      >
+        <span
+          ref={
+            interactive
+              ? (el) => {
+                  if (!wKey) return;
+                  if (el) glyphRefs.current.set(wKey, el);
+                  else glyphRefs.current.delete(wKey);
+                }
+              : undefined
+          }
           aria-hidden="true"
-          className="ayah-capsule-glass"
+          className={`leading-none ${isMasked ? 'select-none opacity-0' : 'opacity-100'}`}
+        >
+          {w.code_v2}
+        </span>
+      </button>
+    );
+  };
+
+  const renderPageLines = (
+    pageNum: number,
+    layout: MushafPageLayout,
+    fontFamily: string,
+    pageFit: MushafFitResult,
+    interactive: boolean,
+  ) => {
+    return layout.lines.map((line) => {
+      if (line.line_type === 'surah_name') {
+        return (
+          <div
+            key={`p${pageNum}-l${line.line_number}`}
+            data-line-number={line.line_number}
+            data-line-type="surah_name"
+            data-centered="true"
+            className="flex w-full shrink-0 items-center justify-center overflow-hidden whitespace-nowrap text-center font-bold text-white"
+            style={{
+              height: `${pageFit.lineHeightPx}px`,
+              fontSize: `${Math.round(pageFit.fontSizePx * 0.92 * 10) / 10}px`,
+              lineHeight: 1,
+              letterSpacing: 0,
+            }}
+          >
+            سورة {line.surah_name}
+          </div>
+        );
+      }
+
+      if (line.line_type === 'basmallah') {
+        return (
+          <div
+            key={`p${pageNum}-l${line.line_number}`}
+            data-line-number={line.line_number}
+            data-line-type="basmallah"
+            data-centered="true"
+            className="font-uthmani flex w-full shrink-0 items-center justify-center overflow-hidden whitespace-nowrap text-center text-white"
+            style={{
+              height: `${pageFit.lineHeightPx}px`,
+              fontSize: `${Math.round(pageFit.fontSizePx * 0.96 * 10) / 10}px`,
+              lineHeight: 1,
+              letterSpacing: 0,
+            }}
+          >
+            {BISMILLAH_QPC_HAFS}
+          </div>
+        );
+      }
+
+      const words = line.words ?? [];
+      return (
+        <div
+          key={`p${pageNum}-l${line.line_number}`}
+          data-line-number={line.line_number}
+          data-line-type="ayah"
+          data-centered={line.is_centered ? 'true' : 'false'}
+          data-first-word-id={line.first_word_id ?? ''}
+          data-last-word-id={line.last_word_id ?? ''}
+          className={`flex w-full shrink-0 flex-nowrap items-center text-white ${
+            line.is_centered ? 'justify-center' : 'justify-between'
+          }`}
           style={{
-            width: `${capsuleRect.w}px`,
-            height: `${capsuleRect.h}px`,
-            transform: `translate3d(${capsuleRect.x}px, ${capsuleRect.y}px, 0)`,
-            transitionDuration: `${resolveCapsuleTransitionMs(tracking)}ms`,
-            opacity: listening || tracking ? 1 : 0.72,
+            height: `${pageFit.lineHeightPx}px`,
+            fontFamily: `"${fontFamily}"`,
+            fontSize: `${pageFit.fontSizePx}px`,
+            lineHeight: 1,
+            letterSpacing: 0,
+            gap: line.is_centered ? '0.12em' : '0px',
+            fontFeatureSettings: '"kern" 1, "liga" 1, "calt" 1',
+            fontSynthesis: 'none',
+            textRendering: 'geometricPrecision',
           }}
         >
-          {listening && (
-            <div
-              className="ayah-capsule-fill"
-              style={{
-                transform: `scaleX(${Math.max(0.08, Math.min(1, subwordProgress))})`,
-              }}
-            />
-          )}
+          {words.map((w) => renderWordToken(w, interactive))}
         </div>
-      )}
+      );
+    });
+  };
 
-      <div className="relative z-10 mx-auto max-w-[44rem]">
-        {/* Fallback Surah Header & Bismillah when not rendering authentic QCF page lines */}
-        {!renderQcfMode && chapter && (
-          <div className="mb-5 text-center">
-            <div className="inline-flex items-center justify-center gap-4 border-y border-black/10 px-8 py-2 dark:border-white/12">
-              <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
-              <h2 className="font-uthmani text-2xl text-[#141413] sm:text-3xl dark:text-[#F5F2EA]">
-                سورة {chapter.nameArabic}
-              </h2>
-              <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
-            </div>
-          </div>
-        )}
-
-        {!renderQcfMode && chapter?.bismillahPre && (
-          <div className="font-uthmani mb-7 text-center text-[1.75rem] text-[#141413]/90 sm:text-[2.1rem] dark:text-[#F5F2EA]/92">
-            {BISMILLAH_UTHMANI}
-          </div>
-        )}
-
-        {versesLoading || qcfFontLoading || (qcfFontLoaded && !qcfPageLayout && qcfLayoutLoading) ? (
+  return (
+    <div
+      ref={viewportRef}
+      data-testid="mushaf-sheet"
+      data-dragging={isDraggingUI ? 'true' : 'false'}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={(e) => finishPointerDrag(e, false)}
+      onPointerCancel={(e) => finishPointerDrag(e, true)}
+      onCopy={handleCopy}
+      className={`fixed inset-x-0 z-10 overflow-hidden bg-black ${
+        isDraggingUI ? 'cursor-grabbing select-none' : 'cursor-grab'
+      }`}
+      style={{
+        top: 'calc(env(safe-area-inset-top, 0px) + 56px)',
+        bottom: 'calc(env(safe-area-inset-bottom, 0px) + 67px)',
+        touchAction: 'pan-y',
+      }}
+    >
+      {/* Peeking Neighbor Sheet Layer (renders underneath active sheet during RTL drag) */}
+      <div
+        ref={neighborPaneRef}
+        aria-hidden="true"
+        data-testid="mushaf-neighbor-pane"
+        data-peek-page={peekPage ?? ''}
+        className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black px-[10px]"
+        style={{
+          visibility: peekPage !== null ? 'visible' : 'hidden',
+          transformOrigin: 'center center',
+          willChange: 'transform',
+        }}
+      >
+        {neighborBundle ? (
           <div
-            data-testid="mushaf-page-loader"
-            className="py-24 text-center text-sm text-[#6B655B] dark:text-white/55"
+            dir="rtl"
+            className="mushaf-qpc-text relative flex flex-col justify-center bg-black text-white"
+            style={{
+              width: `${neighborBundle.fit.contentWidthPx}px`,
+              maxWidth: '100%',
+              height: `${neighborBundle.fit.totalBlockHeightPx}px`,
+            }}
           >
-            {qcfFontLoading || qcfLayoutLoading
-              ? `جارٍ تهيئة خط الصفحة ${toArabicIndic(mushafPage)}...`
-              : 'جارٍ فتح صفحة المصحف...'}
+            {renderPageLines(
+              neighborBundle.page,
+              neighborBundle.layout,
+              neighborBundle.family,
+              neighborBundle.fit,
+              false,
+            )}
           </div>
-        ) : (
-          <>
-            {qcfFontError && (
-              <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-4 py-2.5 text-xs text-[#92400E] dark:border-[#FBBF24]/30 dark:bg-[#F59E0B]/12 dark:text-[#FCD34D]">
-                <span>{qcfFontError}</span>
-                <button
-                  type="button"
-                  onClick={onOpenFontManager}
-                  className="rounded-full bg-[#141413] px-3 py-1 text-[11px] font-semibold text-white dark:bg-[#F5F2EA] dark:text-[#141413]"
-                >
-                  تنزيل خطوط المصحف
-                </button>
-              </div>
-            )}
+        ) : peekPage !== null ? (
+          <div className="h-5 w-5 animate-spin rounded-full border-2 border-white/15 border-t-white/70" />
+        ) : null}
 
-            {renderQcfMode && qcfPageLayout ? (
-              <div
-                dir="rtl"
-                data-testid="mushaf-verses-stage"
-                data-mushaf-page={mushafPage}
-                data-qcf-font={qcfFontFamily ?? 'fallback'}
-                data-qcf-ready="true"
-                data-qcf-render-mode="qpcV2"
-                className="space-y-1.5 text-center text-[#141413] dark:text-[#F5F2EA]"
-              >
-                {qcfPageLayout.lines.map((line) => {
-                  if (line.type === 'surah-header') {
-                    const headerLabel = (line.text || '').trim();
-                    return (
-                      <div key={`line-${line.line}`} className="my-4 text-center">
-                        <div className="inline-flex items-center justify-center gap-4 border-y border-black/10 px-8 py-2 dark:border-white/12">
-                          <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
-                          <h2 className="font-uthmani text-2xl text-[#141413] sm:text-3xl dark:text-[#F5F2EA]">
-                            {headerLabel}
-                          </h2>
-                          <span className="h-1 w-1 rounded-full bg-[#8C5A2B]/40 dark:bg-white/35" />
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  if (line.type === 'basmala') {
-                    return (
-                      <div
-                        key={`line-${line.line}`}
-                        className="font-uthmani mb-4 mt-1 text-center text-[1.65rem] text-[#141413]/90 sm:text-[2rem] dark:text-[#F5F2EA]/92"
-                      >
-                        {BISMILLAH_UTHMANI}
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={`line-${line.line}`}
-                      style={{
-                        fontFamily: `"${qcfFontFamily}", var(--font-uthmani)`,
-                        fontFeatureSettings: '"kern" 1, "liga" 1, "calt" 1',
-                        letterSpacing: 0,
-                      }}
-                      className="flex flex-wrap items-baseline justify-center gap-x-0.5 text-[1.62rem] leading-[2.08] sm:gap-x-1 sm:text-[2.28rem] sm:leading-[2.15]"
-                    >
-                      {(line.words ?? []).map((w, wIdx) => {
-                        const loc = parseWordLocation(w.location);
-                        const isActiveSurah = !chapter || (loc !== null && loc.surah === chapter.id);
-                        const wKey = loc && isActiveSurah ? `${loc.ayah}:${loc.wordIndex}` : null;
-                        const { wordGlyphs, ayahEndGlyph } = splitQcfWordGlyphs(w.qpcV2);
-                        const cleanArabic = stripArabicTrailingAyahNumber(w.word);
-
-                        const fb = wKey ? wordFeedbackByKey[wKey] : undefined;
-                        const liveStatus: LiveWordMatchStatus | undefined = wKey
-                          ? liveCommitted[wKey]
-                          : undefined;
-                        const effectiveStatus: LiveWordMatchStatus | undefined = fb
-                          ? fb.status
-                          : liveStatus === 'matched'
-                            ? 'matched'
-                            : undefined;
-
-                        const isFirstWordAnchor = loc?.wordIndex === 0;
-                        const isHinted = wKey ? hintedKeys.has(wKey) : false;
-                        const isRevealedByRecite = wKey
-                          ? listening
-                            ? revealedKeys.has(wKey) || liveStatus === 'matched'
-                            : revealedKeys.has(wKey) || liveStatus === 'matched' || Boolean(fb)
-                          : false;
-                        const isMasked =
-                          Boolean(wKey) &&
-                          isActiveSurah &&
-                          hifdhMode &&
-                          !isRevealedByRecite &&
-                          !isHinted &&
-                          (!isFirstWordAnchor || (loc !== null && hiddenAnchorAyahs.has(loc.ayah)));
-                        const isPausePrompt =
-                          Boolean(wKey) && hifdhMode && isMasked && pausePromptWordKey === wKey;
-
-                        let toneClass = 'hover:bg-black/5 dark:hover:bg-white/8';
-                        if (isMasked) {
-                          toneClass = isPausePrompt
-                            ? 'hifdh-mask-pill hifdh-pause-prompt'
-                            : 'hifdh-mask-pill';
-                        } else if (isHinted && (!fb || fb.status === 'matched')) {
-                          toneClass =
-                            'rounded-md text-[#1D4ED8] underline decoration-[#3B82F6]/60 decoration-2 underline-offset-[10px] dark:text-[#93C5FD] dark:decoration-[#60A5FA]/70';
-                        } else if (effectiveStatus === 'matched') {
-                          toneClass =
-                            'text-[#14533B] dark:text-[#86EFAC] hover:bg-[#10B981]/10';
-                        } else if (effectiveStatus === 'warning') {
-                          toneClass =
-                            'rounded-md bg-[#F59E0B]/16 text-[#92400E] underline decoration-[#D97706] decoration-wavy decoration-2 underline-offset-[10px] dark:bg-[#F59E0B]/20 dark:text-[#FCD34D] dark:decoration-[#FBBF24]';
-                        } else if (effectiveStatus === 'missed') {
-                          toneClass =
-                            'rounded-md bg-[#EF4444]/14 text-[#991B1B] underline decoration-[#DC2626] decoration-2 underline-offset-[10px] dark:bg-[#EF4444]/22 dark:text-[#FCA5A5] dark:decoration-[#F87171]';
-                        }
-
-                        return (
-                          <span key={`${w.location}-${wIdx}`} className="inline-flex items-baseline">
-                            <button
-                              type="button"
-                              ref={(el) => {
-                                if (!wKey) return;
-                                if (el) wordRefs.current.set(wKey, el);
-                                else wordRefs.current.delete(wKey);
-                              }}
-                              data-word-key={wKey ?? w.location}
-                              data-qcf-glyph="true"
-                              data-masked={isMasked ? 'true' : 'false'}
-                              data-hinted={isHinted ? 'true' : 'false'}
-                              data-status={effectiveStatus ?? 'none'}
-                              data-pause-prompt={isPausePrompt ? 'true' : 'false'}
-                              onPointerDown={() => {
-                                longPressFiredRef.current = false;
-                                cancelLongPress();
-                                if (hifdhMode && isFirstWordAnchor && loc && isActiveSurah) {
-                                  longPressTimerRef.current = window.setTimeout(() => {
-                                    longPressFiredRef.current = true;
-                                    onToggleAnchorHidden(loc.ayah);
-                                  }, 500);
-                                  return;
-                                }
-                                if (loc) {
-                                  longPressTimerRef.current = window.setTimeout(() => {
-                                    longPressFiredRef.current = true;
-                                    onPlayAyahAudio(loc.surah, loc.ayah);
-                                  }, 480);
-                                }
-                              }}
-                              onPointerUp={cancelLongPress}
-                              onPointerLeave={cancelLongPress}
-                              onPointerCancel={cancelLongPress}
-                              onClick={() => {
-                                if (longPressFiredRef.current) {
-                                  longPressFiredRef.current = false;
-                                  return;
-                                }
-                                if (!loc) return;
-                                if (!isActiveSurah) {
-                                  onSelectSurahAyah(loc.surah, loc.ayah, loc.wordIndex);
-                                  return;
-                                }
-                                if (wKey && isMasked) {
-                                  onPeekWord(wKey);
-                                  return;
-                                }
-                                if (wKey && fb) {
-                                  setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
-                                  return;
-                                }
-                                if (wKey && liveStatus && liveStatus !== 'matched') {
-                                  setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
-                                  return;
-                                }
-                                onSelectAyah(loc.ayah);
-                                onSelectManualWord(loc.ayah, loc.wordIndex);
-                              }}
-                              aria-label={
-                                isMasked && loc
-                                  ? `كلمة مخفية — اضغط لإظهار التلميح (آية ${loc.ayah})`
-                                  : isHinted
-                                    ? `${cleanArabic} — كُشفت عبر تلميح`
-                                    : effectiveStatus === 'matched'
-                                      ? `${cleanArabic} — متطابقة`
-                                      : effectiveStatus === 'warning'
-                                        ? `${cleanArabic} — تنبيه تجويد أو تشكيل`
-                                        : effectiveStatus === 'missed'
-                                          ? `${cleanArabic} — موضع للمراجعة أو التخطي`
-                                          : loc
-                                            ? `${cleanArabic} — الآية ${loc.ayah}`
-                                            : cleanArabic
-                              }
-                              className={`relative inline-block cursor-pointer rounded-md px-0.5 py-0.5 align-baseline font-inherit leading-[1.36] transition-colors focus-visible:outline-2 focus-visible:outline-[#63b3ff] ${toneClass}`}
-                            >
-                              <span
-                                ref={(el) => {
-                                  if (!wKey) return;
-                                  if (el) glyphRefs.current.set(wKey, el);
-                                  else glyphRefs.current.delete(wKey);
-                                }}
-                                className={`inline transition-opacity duration-150 ease-out ${
-                                  isMasked ? 'select-none opacity-0' : 'opacity-100'
-                                }`}
-                              >
-                                {wordGlyphs}
-                              </span>
-                            </button>
-                            {ayahEndGlyph && loc && (
-                              <AyahMarkerButton
-                                surah={loc.surah}
-                                ayah={loc.ayah}
-                                isActiveSurah={isActiveSurah}
-                                glyph={ayahEndGlyph}
-                                audioState={
-                                  playingAyahKey === `${loc.surah}:${loc.ayah}`
-                                    ? 'playing'
-                                    : loadingAyahKey === `${loc.surah}:${loc.ayah}`
-                                      ? 'loading'
-                                      : 'idle'
-                                }
-                                onToggle={() => onToggleAyahAudio(loc.surah, loc.ayah)}
-                              />
-                            )}
-                            {ayahEndGlyph && !loc && (
-                              <span
-                                aria-label="نهاية الآية"
-                                className="mx-0.5 inline-block select-none font-inherit text-[#8C5A2B] dark:text-[#D4B483]"
-                              >
-                                {ayahEndGlyph}
-                              </span>
-                            )}
-                          </span>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div
-                dir="rtl"
-                data-testid="mushaf-verses-stage"
-                data-mushaf-page={mushafPage}
-                data-qcf-font={qcfFontLoaded && qcfFontFamily ? qcfFontFamily : 'fallback'}
-                data-qcf-ready={qcfFontLoaded ? 'true' : 'false'}
-                data-qcf-render-mode="uthmani-fallback"
-                className="font-uthmani text-center text-[1.68rem] leading-[2.45] text-[#141413] sm:text-[2.45rem] sm:leading-[2.85] dark:text-[#F5F2EA]"
-              >
-              {tokenizedVerses.map(({ verse, parsed }) => {
-              const lastIdx = parsed.tokens.length - 1;
-
-              const renderToken = (tok: (typeof parsed.tokens)[number], tIdx: number) => {
-                if (tok.kind === 'ornament' || tok.wordIndex === null) {
-                  return (
-                    <span
-                      key={`${verse.key}-orn-${tIdx}`}
-                      className="mx-1 select-none text-[#8C5A2B] dark:text-white/60"
-                    >
-                      {tok.text}{' '}
-                    </span>
-                  );
-                }
-
-                const wKey = `${verse.ayah}:${tok.wordIndex}`;
-                const fb = wordFeedbackByKey[wKey];
-                const liveStatus: LiveWordMatchStatus | undefined = liveCommitted[wKey];
-
-                // Zero False Positives rule: during streaming, only show calm 'matched' tracking
-                // for post-word-settled words; yellow/red judgements come strictly from post-take
-                // calibrated evaluation (`fb.status`).
-                const effectiveStatus: LiveWordMatchStatus | undefined = fb
-                  ? fb.status
-                  : liveStatus === 'matched'
-                    ? 'matched'
-                    : undefined;
-
-                const isFirstWordAnchor = tok.wordIndex === 0;
-                const isHinted = hintedKeys.has(wKey);
-                const isRevealedByRecite = listening
-                  ? revealedKeys.has(wKey) || liveStatus === 'matched'
-                  : revealedKeys.has(wKey) || liveStatus === 'matched' || Boolean(fb);
-                const isMasked =
-                  hifdhMode &&
-                  !isRevealedByRecite &&
-                  !isHinted &&
-                  (!isFirstWordAnchor || hiddenAnchorAyahs.has(verse.ayah));
-
-                const isPausePrompt = hifdhMode && isMasked && pausePromptWordKey === wKey;
-
-                let toneClass = 'hover:bg-black/5 dark:hover:bg-white/8';
-                if (isMasked) {
-                  toneClass = isPausePrompt
-                    ? 'hifdh-mask-pill hifdh-pause-prompt'
-                    : 'hifdh-mask-pill';
-                } else if (isHinted && (!fb || fb.status === 'matched')) {
-                  toneClass =
-                    'rounded-md text-[#1D4ED8] underline decoration-[#3B82F6]/60 decoration-2 underline-offset-[10px] dark:text-[#93C5FD] dark:decoration-[#60A5FA]/70';
-                } else if (effectiveStatus === 'matched') {
-                  toneClass =
-                    'text-[#14533B] dark:text-[#86EFAC] hover:bg-[#10B981]/10';
-                } else if (effectiveStatus === 'warning') {
-                  toneClass =
-                    'rounded-md bg-[#F59E0B]/16 text-[#92400E] underline decoration-[#D97706] decoration-wavy decoration-2 underline-offset-[10px] dark:bg-[#F59E0B]/20 dark:text-[#FCD34D] dark:decoration-[#FBBF24]';
-                } else if (effectiveStatus === 'missed') {
-                  toneClass =
-                    'rounded-md bg-[#EF4444]/14 text-[#991B1B] underline decoration-[#DC2626] decoration-2 underline-offset-[10px] dark:bg-[#EF4444]/22 dark:text-[#FCA5A5] dark:decoration-[#F87171]';
-                }
-
-                return (
-                  <span key={wKey} className="inline">
-                    <button
-                      type="button"
-                      ref={(el) => {
-                        if (el) wordRefs.current.set(wKey, el);
-                        else wordRefs.current.delete(wKey);
-                      }}
-                      data-word-key={wKey}
-                      data-masked={isMasked ? 'true' : 'false'}
-                      data-hinted={isHinted ? 'true' : 'false'}
-                      data-status={effectiveStatus ?? 'none'}
-                      data-pause-prompt={isPausePrompt ? 'true' : 'false'}
-                      onPointerDown={() => {
-                        longPressFiredRef.current = false;
-                        cancelLongPress();
-                        if (hifdhMode && isFirstWordAnchor) {
-                          longPressTimerRef.current = window.setTimeout(() => {
-                            longPressFiredRef.current = true;
-                            onToggleAnchorHidden(verse.ayah);
-                          }, 500);
-                          return;
-                        }
-                        longPressTimerRef.current = window.setTimeout(() => {
-                          longPressFiredRef.current = true;
-                          onPlayAyahAudio(chapter?.id ?? 1, verse.ayah);
-                        }, 480);
-                      }}
-                      onPointerUp={cancelLongPress}
-                      onPointerLeave={cancelLongPress}
-                      onPointerCancel={cancelLongPress}
-                      onClick={() => {
-                        if (longPressFiredRef.current) {
-                          longPressFiredRef.current = false;
-                          return;
-                        }
-                        if (isMasked) {
-                          onPeekWord(wKey);
-                          return;
-                        }
-                        if (fb) {
-                          setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
-                          return;
-                        }
-                        if (liveStatus && liveStatus !== 'matched') {
-                          setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
-                          return;
-                        }
-                        onSelectAyah(verse.ayah);
-                        onSelectManualWord(verse.ayah, tok.wordIndex!);
-                      }}
-                      aria-label={
-                        isMasked
-                          ? `كلمة مخفية — اضغط لإظهار التلميح (آية ${verse.ayah})`
-                          : isHinted
-                            ? `${tok.text} — كُشفت عبر تلميح`
-                            : effectiveStatus === 'matched'
-                              ? `${tok.text} — متطابقة`
-                              : effectiveStatus === 'warning'
-                                ? `${tok.text} — تنبيه تجويد أو تشكيل`
-                                : effectiveStatus === 'missed'
-                                  ? `${tok.text} — موضع للمراجعة أو التخطي`
-                                  : `${tok.text} — الآية ${verse.ayah}`
-                      }
-                      className={`relative inline-block cursor-pointer rounded-md px-1.5 py-0.5 align-baseline font-inherit leading-[1.36] transition-colors focus-visible:outline-2 focus-visible:outline-[#63b3ff] ${toneClass}`}
-                    >
-                      <span
-                        ref={(el) => {
-                          if (el) glyphRefs.current.set(wKey, el);
-                          else glyphRefs.current.delete(wKey);
-                        }}
-                        className={`inline transition-opacity duration-150 ease-out ${
-                          isMasked ? 'select-none opacity-0' : 'opacity-100'
-                        }`}
-                      >
-                        {tok.text}
-                      </span>
-                    </button>{' '}
-                  </span>
-                );
-              };
-
-              return (
-                <span
-                  key={verse.key}
-                  data-ayah-number={verse.ayah}
-                  className="inline"
-                >
-                  {parsed.tokens.slice(0, Math.max(0, lastIdx)).map((tok, tIdx) => renderToken(tok, tIdx))}
-                  {lastIdx >= 0 ? (
-                    <span className="whitespace-nowrap">
-                      {renderToken(parsed.tokens[lastIdx], lastIdx)}
-                      <AyahMarkerButton
-                        surah={chapter?.id ?? 1}
-                        ayah={verse.ayah}
-                        isActiveSurah
-                        audioState={
-                          playingAyahKey === `${chapter?.id ?? 1}:${verse.ayah}`
-                            ? 'playing'
-                            : loadingAyahKey === `${chapter?.id ?? 1}:${verse.ayah}`
-                              ? 'loading'
-                              : 'idle'
-                        }
-                        onToggle={() => onToggleAyahAudio(chapter?.id ?? 1, verse.ayah)}
-                      />
-                    </span>
-                  ) : (
-                    <AyahMarkerButton
-                      surah={chapter?.id ?? 1}
-                      ayah={verse.ayah}
-                      isActiveSurah
-                      audioState={
-                        playingAyahKey === `${chapter?.id ?? 1}:${verse.ayah}`
-                          ? 'playing'
-                          : loadingAyahKey === `${chapter?.id ?? 1}:${verse.ayah}`
-                            ? 'loading'
-                            : 'idle'
-                      }
-                      onToggle={() => onToggleAyahAudio(chapter?.id ?? 1, verse.ayah)}
-                    />
-                  )}{' '}
-                </span>
-              );
-            })}
-            </div>
-            )}
-
-            {/* Mushaf Page Navigator */}
-            <div className="mt-8 flex items-center justify-center gap-3 text-xs text-[#6B655B] dark:text-white/60">
-              <button
-                type="button"
-                disabled={mushafPage <= 1 || listening}
-                onClick={() => onSelectPage(mushafPage - 1)}
-                data-testid="mushaf-prev-page-btn"
-                className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-black/[0.03] px-3.5 py-1.5 font-medium text-[#141413] transition-colors hover:bg-black/[0.07] disabled:opacity-40 dark:border-white/12 dark:bg-white/[0.05] dark:text-[#F5F2EA] dark:hover:bg-white/[0.1]"
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-                <span>الصفحة السابقة</span>
-              </button>
-              <span className="tabular-nums font-semibold text-[#4A463E] dark:text-white/75">
-                صفحة {toArabicIndic(mushafPage)} من {toArabicIndic(QCF_TOTAL_PAGES)}
-              </span>
-              <button
-                type="button"
-                disabled={mushafPage >= QCF_TOTAL_PAGES || listening}
-                onClick={() => onSelectPage(mushafPage + 1)}
-                data-testid="mushaf-next-page-btn"
-                className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-black/[0.03] px-3.5 py-1.5 font-medium text-[#141413] transition-colors hover:bg-black/[0.07] disabled:opacity-40 dark:border-white/12 dark:bg-white/[0.05] dark:text-[#F5F2EA] dark:hover:bg-white/[0.1]"
-              >
-                <span>الصفحة التالية</span>
-                <ChevronLeft className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </>
-        )}
-
-        <p className="mt-5 text-center text-[11px] text-[#6B655B]/75 dark:text-white/35">
-          الرسم العثماني: مجمع الملك فهد لطباعة المصحف الشريف (حفص عن عاصم · خطوط QCF V2)
-        </p>
+        {/* Subtle depth veil fading out smoothly as the revealed page rises into full clarity */}
+        <div
+          ref={neighborDimRef}
+          className="pointer-events-none absolute inset-0 bg-black"
+          style={{ opacity: 0, willChange: 'opacity' }}
+        />
       </div>
 
-      {/* Compact Weak-Spot Remediation Queue Pill (only shown idle with pending spots) */}
+      {/* Active Sheet Layer (tracks finger / pointer 1:1 in real time) */}
+      <div
+        ref={activePaneRef}
+        className="absolute inset-0 flex items-center justify-center bg-black px-[10px]"
+        style={{
+          transform: 'translate3d(0px, 0, 0)',
+          willChange: isDraggingUI ? 'transform' : 'auto',
+        }}
+      >
+        {/* Subtle crisp cast shadow + paper-rim highlight on the active sheet's trailing edge */}
+        <div
+          ref={edgeShadowRef}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 w-[42px]"
+          style={{ opacity: 0, willChange: 'opacity' }}
+        />
+
+        {/* Strict Font Gate: NEVER show Quran text before its exact QPC V2 font is loaded */}
+        {!canRenderPage ? (
+          qcfFontError ? (
+            <div
+              role="alert"
+              data-testid="mushaf-font-error"
+              className="max-w-xs rounded-2xl bg-[#161616] px-5 py-4 text-center text-xs leading-relaxed text-white"
+            >
+              {qcfFontError}
+            </div>
+          ) : (
+            <div
+              data-testid="mushaf-page-loader"
+              aria-label={`جارٍ تحميل الصفحة ${toArabicIndic(mushafPage)}`}
+              className="h-5 w-5 animate-spin rounded-full border-2 border-white/20 border-t-white"
+            />
+          )
+        ) : (
+          <div
+            ref={pageBlockRef}
+            dir="rtl"
+            data-testid="mushaf-verses-stage"
+            data-mushaf-page={mushafPage}
+            data-qcf-font={qcfFontFamily ?? ''}
+            data-qcf-ready="true"
+            data-qcf-render-mode="qpcV2"
+            data-line-count={qcfPageLayout!.lines.length}
+            data-font-size={fit.fontSizePx}
+            data-line-height={fit.lineHeightPx}
+            className="mushaf-qpc-text relative flex flex-col justify-center bg-black text-white"
+            style={{
+              width: `${fit.contentWidthPx}px`,
+              maxWidth: '100%',
+              height: `${fit.totalBlockHeightPx}px`,
+            }}
+          >
+            {/* Active word frosted tracking lens shown only during live recitation */}
+            {listening && capsuleRect && (
+              <div
+                data-testid="ayah-glass-capsule"
+                data-active-word={activeWordKey ?? ''}
+                aria-hidden="true"
+                className="ayah-capsule-glass"
+                style={{
+                  width: `${capsuleRect.w}px`,
+                  height: `${capsuleRect.h}px`,
+                  transform: `translate3d(${capsuleRect.x}px, ${capsuleRect.y}px, 0)`,
+                  transitionDuration: `${resolveCapsuleTransitionMs(tracking)}ms`,
+                  opacity: 1,
+                }}
+              >
+                <div
+                  className="ayah-capsule-fill"
+                  style={{
+                    transform: `scaleX(${Math.max(0.08, Math.min(1, subwordProgress))})`,
+                  }}
+                />
+              </div>
+            )}
+
+            {renderPageLines(mushafPage, qcfPageLayout!, qcfFontFamily!, fit, true)}
+          </div>
+        )}
+      </div>
+
+      {/* Weak-Spot Review Pill (shown only when idle AND user actually has post-recitation spots) */}
       {!listening && !activePopoverKey && masterySummary && masterySummary.weakSpots.length > 0 && (
-        <div className="pointer-events-none fixed inset-x-4 bottom-24 z-20 flex justify-center">
+        <div
+          className="pointer-events-none fixed inset-x-4 z-20 flex justify-center"
+          style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 78px)' }}
+        >
           <button
             type="button"
             data-testid="weak-spots-queue-pill"
@@ -945,28 +1100,23 @@ export function MushafCapsuleStage({
               if (!first) return;
               onSelectAyah(first.ayah);
               setActivePopoverKey(first.wordKey);
-              const el = wordRefs.current.get(first.wordKey);
-              if (el) {
-                el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-              }
             }}
-            className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-[#F59E0B]/35 bg-[#FAF7F2]/95 px-4 py-1.5 text-xs font-semibold text-[#92400E] shadow-lg backdrop-blur-md transition-transform hover:scale-[1.02] dark:border-[#FBBF24]/30 dark:bg-[#141416]/95 dark:text-[#FCD34D]"
+            className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-[#161616] px-4 py-2 text-xs font-semibold text-[#FCD34D]"
           >
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              مواضع المراجعة ({toArabicIndic(masterySummary.weakSpots.length)})
-            </span>
+            <span>مواضع المراجعة ({toArabicIndic(masterySummary.weakSpots.length)})</span>
           </button>
         </div>
       )}
 
-      {/* Clickable Educational Feedback Popover (anchored cleanly above the bottom capsule) */}
+      {/* Clickable Educational Feedback Popover */}
       {(activeFeedbackItem || liveStatusOfPopover) && activePopoverKey && (
         <div
           role="dialog"
           aria-label="تفاصيل تقييم الكلمة"
           data-testid="word-review-popover"
-          className="fixed inset-x-4 bottom-24 z-30 mx-auto max-w-md rounded-2xl border border-black/10 bg-[#FAF7F2] p-4 text-[#141413] shadow-2xl dark:border-white/14 dark:bg-[#141416] dark:text-[#F5F2EA]"
+          className="fixed inset-x-4 z-30 mx-auto max-w-md rounded-2xl bg-[#161616] p-4 text-white"
+          style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 78px)' }}
         >
           {(() => {
             const status = activeFeedbackItem?.status ?? liveStatusOfPopover ?? 'matched';
@@ -988,19 +1138,21 @@ export function MushafCapsuleStage({
               if (!target) return;
               onSelectAyah(target.ayah);
               setActivePopoverKey(target.wordKey);
-              const el = wordRefs.current.get(target.wordKey);
-              if (el) {
-                el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-              }
             };
 
             return (
               <>
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    {status === 'matched' && <CheckCircle2 className="h-5 w-5 shrink-0 text-[#10B981]" />}
-                    {status === 'warning' && <AlertTriangle className="h-5 w-5 shrink-0 text-[#F59E0B]" />}
-                    {status === 'missed' && <XCircle className="h-5 w-5 shrink-0 text-[#EF4444]" />}
+                    {status === 'matched' && (
+                      <CheckCircle2 className="h-5 w-5 shrink-0 text-[#10B981]" />
+                    )}
+                    {status === 'warning' && (
+                      <AlertTriangle className="h-5 w-5 shrink-0 text-[#F59E0B]" />
+                    )}
+                    {status === 'missed' && (
+                      <XCircle className="h-5 w-5 shrink-0 text-[#EF4444]" />
+                    )}
                     <div>
                       <h3 className="text-sm font-bold">
                         {status === 'matched'
@@ -1009,7 +1161,7 @@ export function MushafCapsuleStage({
                             ? 'تنبيه نطق أو تجويد (آلي)'
                             : 'موضع للمراجعة أو التخطي'}
                       </h3>
-                      <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                      <p className="text-[11px] text-[#BCBCBC]">
                         الآية {toArabicIndic(ayahNum)} · الكلمة {toArabicIndic(wordIdx + 1)}
                         {!activeFeedbackItem && ' · تتبع مباشر'}
                       </p>
@@ -1017,12 +1169,14 @@ export function MushafCapsuleStage({
                   </div>
                   <div className="flex items-center gap-1">
                     {weakSpots.length > 1 && curWeakIdx >= 0 && (
-                      <div className="inline-flex items-center gap-0.5 rounded-full border border-black/10 bg-black/[0.03] px-1.5 py-0.5 text-[10px] text-[#4A463E] dark:border-white/12 dark:bg-white/[0.05] dark:text-white/75">
+                      <div className="inline-flex items-center gap-0.5 rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-white">
                         <button
                           type="button"
-                          onClick={() => stepToWeakSpot((curWeakIdx - 1 + weakSpots.length) % weakSpots.length)}
+                          onClick={() =>
+                            stepToWeakSpot((curWeakIdx - 1 + weakSpots.length) % weakSpots.length)
+                          }
                           aria-label="الموضع السابق للمراجعة"
-                          className="rounded-full p-0.5 hover:bg-black/8 dark:hover:bg-white/12"
+                          className="rounded-full p-0.5 hover:bg-white/15"
                         >
                           <ChevronRight className="h-3 w-3" />
                         </button>
@@ -1033,7 +1187,7 @@ export function MushafCapsuleStage({
                           type="button"
                           onClick={() => stepToWeakSpot((curWeakIdx + 1) % weakSpots.length)}
                           aria-label="الموضع التالي للمراجعة"
-                          className="rounded-full p-0.5 hover:bg-black/8 dark:hover:bg-white/12"
+                          className="rounded-full p-0.5 hover:bg-white/15"
                         >
                           <ChevronLeft className="h-3 w-3" />
                         </button>
@@ -1043,7 +1197,7 @@ export function MushafCapsuleStage({
                       type="button"
                       onClick={() => setActivePopoverKey(null)}
                       aria-label="إغلاق تفاصيل الكلمة"
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#6B655B] hover:bg-black/6 dark:text-white/60 dark:hover:bg-white/10"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#BCBCBC] hover:bg-white/10"
                     >
                       <X className="h-4 w-4" />
                     </button>
@@ -1053,17 +1207,14 @@ export function MushafCapsuleStage({
                 {activeFeedbackItem && activeFeedbackItem.notes.length > 0 ? (
                   <ul className="mt-2.5 space-y-1.5">
                     {activeFeedbackItem.notes.map((n, idx) => (
-                      <li
-                        key={idx}
-                        className="rounded-xl bg-black/4 px-3 py-2 text-xs leading-relaxed dark:bg-white/6"
-                      >
+                      <li key={idx} className="rounded-xl bg-white/8 px-3 py-2 text-xs leading-relaxed">
                         <div className="font-semibold">{n.titleAr}</div>
-                        <p className="mt-0.5 text-[#4A463E] dark:text-white/70">{n.detailAr}</p>
+                        <p className="mt-0.5 text-[#BCBCBC]">{n.detailAr}</p>
                         {n.ruleCategory && (
                           <button
                             type="button"
                             onClick={onOpenRules}
-                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#1D4ED8] underline dark:text-[#93C5FD]"
+                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#93C5FD] underline"
                           >
                             <BookOpen className="h-3.5 w-3.5" />
                             <span>موضع القاعدة في كتب التجويد</span>
@@ -1073,11 +1224,11 @@ export function MushafCapsuleStage({
                     ))}
                   </ul>
                 ) : !activeFeedbackItem ? (
-                  <p className="mt-2 text-xs text-[#4A463E] dark:text-white/70">
+                  <p className="mt-2 text-xs text-[#BCBCBC]">
                     تم رصد اختلاف صوتي لحظي أثناء التتبع؛ يُعتمد التقييم المعاير النهائي فور إيقاف التلاوة.
                   </p>
                 ) : (
-                  <p className="mt-2 text-xs text-[#4A463E] dark:text-white/70">
+                  <p className="mt-2 text-xs text-[#BCBCBC]">
                     لم تُسجَّل ملاحظات تجويد أو تشكيل في هذه الكلمة ضمن مستوى الدقة المحدد.
                   </p>
                 )}
@@ -1085,25 +1236,25 @@ export function MushafCapsuleStage({
                 {insight && (insight.durationMs !== null || insight.maddTelemetry.length > 0) && (
                   <div
                     data-testid="acoustic-telemetry-row"
-                    className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[#6B655B] dark:text-white/65"
+                    className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[#BCBCBC]"
                   >
                     {insight.durationMs !== null && (
-                      <span className="tabular-nums rounded-full border border-black/10 bg-black/[0.03] px-2.5 py-0.5 dark:border-white/12 dark:bg-white/[0.05]">
+                      <span className="tabular-nums rounded-full bg-white/8 px-2.5 py-0.5">
                         الزمن الصوتي: {toArabicIndic(insight.durationMs)} مللي ثانية
                       </span>
                     )}
                     {insight.totalPhonemes > 0 && (
-                      <span className="tabular-nums rounded-full border border-black/10 bg-black/[0.03] px-2.5 py-0.5 dark:border-white/12 dark:bg-white/[0.05]">
-                        وحدات النطق: {toArabicIndic(insight.alignedPhonemes)}/{toArabicIndic(insight.totalPhonemes)}
+                      <span className="tabular-nums rounded-full bg-white/8 px-2.5 py-0.5">
+                        وحدات النطق: {toArabicIndic(insight.alignedPhonemes)}/
+                        {toArabicIndic(insight.totalPhonemes)}
                       </span>
                     )}
                     {insight.maddTelemetry.map((mt, mIdx) => (
-                      <span
-                        key={mIdx}
-                        className="tabular-nums rounded-full border border-black/10 bg-black/[0.03] px-2.5 py-0.5 dark:border-white/12 dark:bg-white/[0.05]"
-                      >
+                      <span key={mIdx} className="tabular-nums rounded-full bg-white/8 px-2.5 py-0.5">
                         {MADD_CLASS_LABELS_AR[mt.maddClass]}:{' '}
-                        {mt.measuredCount !== null ? `${toArabicIndic(mt.measuredCount)} حركات` : '—'}
+                        {mt.measuredCount !== null
+                          ? `${toArabicIndic(mt.measuredCount)} حركات`
+                          : '—'}
                         {mt.ratioToShortVowel !== null ? ` (${mt.ratioToShortVowel}×)` : ''}
                       </span>
                     ))}
@@ -1111,7 +1262,7 @@ export function MushafCapsuleStage({
                 )}
 
                 {hasUnverifiedNotes && (
-                  <p className="mt-2 text-[11px] leading-snug text-[#6B655B] dark:text-white/55">
+                  <p className="mt-2 text-[11px] leading-snug text-[#BCBCBC]">
                     ملاحظة آلية أولية غير متحقق منها بعد — قد تخطئ، ولا تغني عن التلقي على الشيخ المتقن.
                   </p>
                 )}
@@ -1123,7 +1274,7 @@ export function MushafCapsuleStage({
                       setActivePopoverKey(null);
                       onRetryFromWord(ayahNum, wordIdx);
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-[#141416] px-3.5 py-1.5 text-xs font-semibold text-white dark:bg-white dark:text-[#141416]"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-black"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>إعادة من هنا</span>
@@ -1132,7 +1283,7 @@ export function MushafCapsuleStage({
                     type="button"
                     data-testid="popover-listen-ayah-btn"
                     onClick={() => onToggleAyahAudio(surahNum, ayahNum)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium text-[#141413] hover:bg-black/5 dark:border-white/15 dark:text-white/85 dark:hover:bg-white/10"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white"
                   >
                     {isPlayingThisAyah ? (
                       <>
@@ -1155,7 +1306,7 @@ export function MushafCapsuleStage({
                         setActivePopoverKey(null);
                         onDismissWordFeedback(target);
                       }}
-                      className="inline-flex items-center gap-1 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium text-[#4A463E] hover:bg-black/5 dark:border-white/15 dark:text-white/80 dark:hover:bg-white/10"
+                      className="inline-flex items-center gap-1 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white"
                     >
                       <Check className="h-3.5 w-3.5" />
                       <span>تجاهل الملاحظة</span>
@@ -1168,7 +1319,7 @@ export function MushafCapsuleStage({
                         setActivePopoverKey(null);
                         onSkipToNextAyah(ayahNum + 1);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3.5 py-1.5 text-xs font-medium text-[#4A463E] dark:border-white/15 dark:text-white/80"
+                      className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-medium text-white"
                     >
                       <SkipForward className="h-3.5 w-3.5" />
                       <span>الآية {toArabicIndic(ayahNum + 1)}</span>

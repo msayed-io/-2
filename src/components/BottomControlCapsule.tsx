@@ -1,29 +1,30 @@
 import type { MutableRefObject } from 'react';
-import { BookOpen, ChevronLeft, ChevronRight, Eye, EyeOff, SlidersHorizontal } from 'lucide-react';
 import type { EngineReadinessPhase } from '../engine';
 import { VoiceOrb, type VoiceOrbState } from './VoiceOrb';
+import {
+  MaterialHomeIcon,
+  MaterialMenuBookIcon,
+  MaterialMicIcon,
+  MaterialTuneIcon,
+} from './MaterialIcons';
 
 interface BottomControlCapsuleProps {
   orbState: VoiceOrbState;
   readinessPhase: EngineReadinessPhase;
   readinessLabelAr: string;
-  activeSource: 'mic' | 'clip' | null;
+  activeSource?: 'mic' | 'clip' | null;
   audioEnergyRef?: MutableRefObject<number>;
   disabled?: boolean;
-  hifdhMode: boolean;
-  canPrevAyah: boolean;
-  canNextAyah: boolean;
   onOrbClick: () => void;
-  onToggleHifdh: () => void;
-  onPrevAyah: () => void;
-  onNextAyah: () => void;
   onOpenSurahs: () => void;
   onOpenSettings: () => void;
 }
 
 /**
- * Sleek classic rounded bottom capsule bar (solid matte charcoal/ivory without glassmorphism/glow
- * on the outer bar) housing the clean VoiceOrb and an icon-only Eye/EyeOff Hifdh toggle beside it.
+ * Bottom control bar matching the Madinah Mushaf OLED identity:
+ * - Idle state: exact reference geometry (45x45 inert Home circle + 8px gap + 193x45 action capsule)
+ * - Active state (listen / think): smoothly transitions to the signature solo liquid-silver
+ *   <VoiceOrb /> capsule driven in real time by SDK PCM RMS audio energy.
  */
 export function BottomControlCapsule({
   orbState,
@@ -32,27 +33,24 @@ export function BottomControlCapsule({
   activeSource,
   audioEnergyRef,
   disabled,
-  hifdhMode,
-  canPrevAyah,
-  canNextAyah,
   onOrbClick,
-  onToggleHifdh,
-  onPrevAyah,
-  onNextAyah,
   onOpenSurahs,
   onOpenSettings,
 }: BottomControlCapsuleProps) {
-  const isListening = orbState === 'listen';
+  const isActive = orbState === 'listen' || orbState === 'think';
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex flex-col items-center gap-1.5 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
-      {isListening ? (
+    <div
+      dir="ltr"
+      className="pointer-events-none fixed inset-x-0 z-40 flex items-center justify-center"
+      style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 22px)' }}
+    >
+      {isActive ? (
         <div
-          aria-label={readinessLabelAr}
           data-testid="bottom-control-capsule"
-          data-listening="true"
+          data-listening={orbState === 'listen' ? 'true' : 'false'}
           data-engine-state={readinessPhase}
-          className="solo-capsule-enter pointer-events-auto inline-flex items-center justify-center"
+          className="solo-capsule-enter pointer-events-auto flex items-center justify-center"
         >
           <VoiceOrb
             state={orbState}
@@ -64,83 +62,66 @@ export function BottomControlCapsule({
           />
         </div>
       ) : (
-        <nav
-          aria-label="شريط التحكم السفلي"
+        <div
           data-testid="bottom-control-capsule"
           data-listening="false"
           data-engine-state={readinessPhase}
-          className="pointer-events-auto inline-flex max-w-full items-center gap-2 rounded-full border border-black/10 bg-[#FAF7F2] px-2.5 py-2 shadow-[0_10px_28px_rgba(0,0,0,0.12)] dark:border-white/12 dark:bg-[#141416] dark:shadow-[0_14px_34px_rgba(0,0,0,0.55)]"
+          className="pointer-events-auto flex items-center"
+          style={{ gap: '8px' }}
         >
-          {/* Surah Index */}
+          {/* Standalone 45x45 Home Circle (no separate Home view exists in this app) */}
           <button
             type="button"
-            onClick={onOpenSurahs}
-            aria-label="فهرس السور"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 hover:text-[#141413] dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
+            aria-label="الرئيسية (غير متاحة — لا توجد صفحة رئيسية منفصلة)"
+            aria-disabled="true"
+            data-testid="bottom-home-btn"
+            className="inline-flex h-[45px] w-[45px] shrink-0 items-center justify-center rounded-full bg-[#161616] text-white"
           >
-            <BookOpen className="h-[18px] w-[18px]" />
+            <MaterialHomeIcon size={22} />
           </button>
 
-          {/* Previous Ayah */}
-          <button
-            type="button"
-            disabled={!canPrevAyah}
-            onClick={onPrevAyah}
-            aria-label="الآية السابقة"
-            className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 hover:text-[#141413] disabled:opacity-30 sm:inline-flex dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
+          {/* Main 193x45 Action Capsule (left-to-right: Mushaf, Settings, Mic + «تلاوة») */}
+          <nav
+            dir="ltr"
+            aria-label="شريط التحكم السفلي"
+            className="inline-flex h-[45px] w-[193px] shrink-0 items-center justify-between rounded-full bg-[#161616] px-1 text-white"
           >
-            <ChevronRight className="h-[18px] w-[18px]" />
-          </button>
+            <button
+              type="button"
+              onClick={onOpenSurahs}
+              aria-label="المصحف — فهرس السور"
+              data-testid="bottom-mushaf-btn"
+              className="inline-flex h-[44px] w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full text-white transition-opacity hover:opacity-80 focus-visible:outline-1 focus-visible:outline-white/70"
+            >
+              <MaterialMenuBookIcon size={22} />
+            </button>
 
-          {/* Clean Mic Trigger / Active Capsule */}
-          <div className="shrink-0">
-            <VoiceOrb
-              state={orbState}
-              readinessLabelAr={readinessLabelAr}
-              activeSource={activeSource}
-              audioEnergyRef={audioEnergyRef}
-              disabled={disabled}
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="الإعدادات"
+              data-testid="bottom-settings-btn"
+              className="inline-flex h-[44px] w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full text-white transition-opacity hover:opacity-80 focus-visible:outline-1 focus-visible:outline-white/70"
+            >
+              <MaterialTuneIcon size={22} />
+            </button>
+
+            <button
+              type="button"
               onClick={onOrbClick}
-            />
-          </div>
-
-          {/* Icon-Only Hifdh / Memorization Toggle directly beside the mic orb (zero text label) */}
-          <button
-            type="button"
-            data-testid="hifdh-toggle"
-            aria-pressed={hifdhMode}
-            aria-label={hifdhMode ? 'إظهار الكلمات (إيقاف وضع التسميع)' : 'إخفاء الكلمات (وضع التسميع والحفظ)'}
-            onClick={onToggleHifdh}
-            className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2DD4BF] ${
-              hifdhMode
-                ? 'bg-[#1C1917] text-[#F5F2EA] dark:bg-white dark:text-[#141416]'
-                : 'bg-black/5 text-[#4A463E] hover:bg-black/10 hover:text-[#141413] dark:bg-white/8 dark:text-white/75 dark:hover:bg-white/14 dark:hover:text-white'
-            }`}
-          >
-            {hifdhMode ? <EyeOff className="h-[18px] w-[18px]" /> : <Eye className="h-[18px] w-[18px]" />}
-          </button>
-
-          {/* Next Ayah */}
-          <button
-            type="button"
-            disabled={!canNextAyah}
-            onClick={onNextAyah}
-            aria-label="الآية التالية"
-            className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 hover:text-[#141413] disabled:opacity-30 sm:inline-flex dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
-          >
-            <ChevronLeft className="h-[18px] w-[18px]" />
-          </button>
-
-          {/* Settings / Tajweed / Diagnostics Drawer */}
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="الإعدادات والتشخيص"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#4A463E] transition-colors hover:bg-black/6 hover:text-[#141413] dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
-          >
-            <SlidersHorizontal className="h-[18px] w-[18px]" />
-          </button>
-        </nav>
+              disabled={disabled}
+              data-testid="voice-orb"
+              data-state="idle"
+              aria-label="تلاوة — اضغط لبدء التلاوة"
+              className="inline-flex h-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full px-2 text-white transition-opacity hover:opacity-80 focus-visible:outline-1 focus-visible:outline-white/70 disabled:cursor-wait disabled:opacity-60"
+            >
+              <MaterialMicIcon size={21} />
+              <span dir="rtl" className="whitespace-nowrap text-[14px] font-semibold leading-none">
+                تلاوة
+              </span>
+            </button>
+          </nav>
+        </div>
       )}
     </div>
   );

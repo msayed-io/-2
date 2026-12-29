@@ -1,13 +1,14 @@
 {
   "name": "مُرتَّل — تلاوة القرآن بالرسم العثماني",
   "short_name": "مُرتَّل",
-  "description": "تلاوة القرآن الكريم بالرسم العثماني الأصلي لمجمع الملك فهد مع التعرف الصوتي المحلي من مختبر القرآن.",
+  "description": "تلاوة القرآن الكريم بالرسم العثماني الأصلي (مصحف المدينة ١٤٢١هـ — QPC V2) مع التعرف الصوتي المحلي.",
   "lang": "ar",
   "dir": "rtl",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#FAF8F4",
-  "theme_color": "#0F5A45",
+  "background_color": "#000000",
+  "theme_color": "#000000",
   "icons": [
     {
       "src": "/icon-192.png",
