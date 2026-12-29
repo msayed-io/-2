@@ -544,6 +544,10 @@ export function useRecitationShell(): RecitationShellApi {
           break;
         case 'error':
           console.warn('[quran_tarteel]', m.source, m.error.code, m.error.message);
+          // A dead session stream ends the take: never leave the UI "listening" on a closed take.
+          if (listeningRef.current && m.source === 'session' && !BENIGN_ENGINE_ERROR_CODES.has(m.error.code)) {
+            void finalizeTake();
+          }
           if (!BENIGN_ENGINE_ERROR_CODES.has(m.error.code)) setError(describeEngineError(m.error));
           break;
         case 'voiceSearchResult':

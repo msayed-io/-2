@@ -84,6 +84,8 @@ export default function App() {
   const [awaitingHifdhSummary, setAwaitingHifdhSummary] = useState<boolean>(false);
   const [reciterId, setReciterIdState] = useState<ReciterId>(readStoredReciterId);
   const [selfCheckRunning, setSelfCheckRunning] = useState<boolean>(false);
+  /** A start pressed while the engine was preparing: fires the instant the engine is ready. */
+  const [startPending, setStartPending] = useState<boolean>(false);
 
   const prevListeningRef = useRef<boolean>(false);
   const sdk = useRecitationShell();
@@ -328,7 +330,7 @@ export default function App() {
 
   const orbState: VoiceOrbState = sdk.listening
     ? 'listen'
-    : sdk.evaluating
+    : sdk.evaluating || startPending
       ? 'think'
       : 'idle';
 
@@ -425,17 +427,38 @@ export default function App() {
   }, []);
 
   const handleOrbClick = () => {
-    // Official quran_tarteel engine: one take at a time; any other state opens the status sheet.
-    if (sdk.readinessPhase !== 'ready') {
-      setActiveSheet('settings');
+    // Official quran_tarteel engine: one take at a time.
+    if (startPending && !sdk.listening) {
+      setStartPending(false); // pressing while queued cancels the pending start
       return;
     }
     if (sdk.listening || sdk.evaluating) {
       void sdk.stop();
       return;
     }
-    void sdk.start();
+    if (sdk.readinessPhase === 'ready') {
+      void sdk.start();
+      return;
+    }
+    if (sdk.readinessPhase === 'booting' || sdk.readinessPhase === 'loading_model') {
+      // First visit only: the model is still downloading (~56MB, once). Show the capsule now
+      // and open the take automatically the moment the engine becomes ready.
+      setStartPending(true);
+      return;
+    }
+    setActiveSheet('settings');
   };
+
+  // Fire (or abort) a queued start as soon as the engine reaches a terminal readiness state.
+  useEffect(() => {
+    if (!startPending) return;
+    if (sdk.readinessPhase === 'ready') {
+      setStartPending(false);
+      void sdk.start();
+    } else if (sdk.readinessPhase === 'error' || sdk.readinessPhase === 'unsupported' || sdk.readinessPhase === 'needs_key') {
+      setStartPending(false);
+    }
+  }, [sdk.readinessPhase, sdk.start, startPending]);
 
   const handleRetryHifdh = () => {
     ayahAudio.stop();
@@ -571,7 +594,9 @@ export default function App() {
       <BottomControlCapsule
         orbState={orbState}
         readinessPhase={sdk.readinessPhase}
-        readinessLabelAr={sdk.readinessLabelAr}
+        readinessLabelAr={startPending && !sdk.listening
+          ? 'سيبدأ التلاوة تلقائياً بعد اكتمال التجهيز — اضغط للإلغاء'
+          : sdk.readinessLabelAr}
         activeSource={sdk.activeSource}
         audioEnergyRef={sdk.audioEnergyRef}
         disabled={sdk.evaluating}
