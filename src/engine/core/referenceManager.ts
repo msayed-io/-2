@@ -137,12 +137,14 @@ export class ReferenceManager {
     const fromAyah = Math.max(minAyah, centerAyah - 1);
     const toAyah = Math.min(maxAyah, centerAyah + 9);
 
-    const results: CachedAyahReference[] = [];
+    const ayahs: number[] = [];
     for (let a = fromAyah; a <= toAyah; a++) {
-      const entry = await this.loadSingleAyahReference(model, surah, a, verses);
-      if (entry) results.push(entry);
+      ayahs.push(a);
     }
-    return results;
+    const loaded = await Promise.all(
+      ayahs.map((a) => this.loadSingleAyahReference(model, surah, a, verses)),
+    );
+    return loaded.filter((entry): entry is CachedAyahReference => entry !== null);
   }
 
   warmAyahReferences(

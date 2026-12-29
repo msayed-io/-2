@@ -40,6 +40,7 @@ import type {
   LiveTrackingSnapshot,
   LiveWordMatchStatus,
   MasterySummary,
+  ModelDownloadInfo,
   ModelRuntimeInfo,
   OriginCheckResult,
   RecitedOutcome,
@@ -80,6 +81,7 @@ export interface TrackingEngineSnapshot {
   readinessLabelAr: string;
   loadingLabel: string;
   downloadProgress: number;
+  modelDownload: ModelDownloadInfo;
   error: EngineFormattedError | null;
   originCheck: OriginCheckResult | null;
   diagnosis: TajweedDiagnosis | null;
@@ -137,10 +139,21 @@ export class QuranTrackingEngine {
   private currentSurah = 1;
   private originCheckedOnce = false;
   private stopRequested = false;
+  private startingTake = false;
+  private activeDownloadPromise: Promise<void> | null = null;
 
   private uiStatus: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
   private loadingLabel = '';
   private downloadProgress = 0;
+  private modelDownload: ModelDownloadInfo = {
+    state: 'checking',
+    bytesDone: 0,
+    bytesTotal: 0,
+    percent: 0,
+    storedBytes: 0,
+    modelVersion: null,
+    errorMessage: null,
+  };
   private error: EngineFormattedError | null = null;
   private originCheck: OriginCheckResult | null = null;
   private diagnosis: TajweedDiagnosis | null = null;
@@ -235,6 +248,7 @@ export class QuranTrackingEngine {
       readinessLabelAr: formatReadinessLabelAr(readinessPhase),
       loadingLabel: this.loadingLabel,
       downloadProgress: this.downloadProgress,
+      modelDownload: this.modelDownload,
       error: this.error,
       originCheck: this.originCheck,
       diagnosis: this.diagnosis,
@@ -261,13 +275,17 @@ export class QuranTrackingEngine {
   };
 
   private syncStatusFromManager(engineStatus: EngineStatus): void {
-    if (engineStatus === 'initializing' || engineStatus === 'downloading' || engineStatus === 'warming') {
+    if (engineStatus === 'initializing' || engineStatus === 'warming') {
       if (this.uiStatus !== 'loading') {
         this.uiStatus = 'loading';
-        this.loadingLabel = 'جاري تجهيز المحرك الصوتي...';
+        this.loadingLabel = 'جاري تهيئة المحرك الصوتي...';
         this.downloadProgress = Math.max(this.downloadProgress, 20);
         this.emit();
       }
+    } else if (engineStatus === 'downloading') {
+      this.uiStatus = 'loading';
+      this.loadingLabel = 'جارٍ تنزيل النموذج الصوتي...';
+      this.emit();
     } else if (engineStatus === 'ready') {
       this.uiStatus = 'ready';
       this.loadingLabel = 'جاهز للتلاوة';
@@ -275,6 +293,15 @@ export class QuranTrackingEngine {
       this.modelInfo = this.modelManager.modelInfo;
       this.sampleClips = this.modelManager.sampleClips;
       this.diagnosis = this.modelManager.diagnosis;
+      if (this.modelDownload.state !== 'ready') {
+        this.modelDownload = {
+          ...this.modelDownload,
+          state: 'ready',
+          percent: 100,
+          modelVersion: this.modelInfo?.version ?? this.modelDownload.modelVersion,
+          errorMessage: null,
+        };
+      }
       this.emit();
     } else if (engineStatus === 'error') {
       this.uiStatus = 'error';
@@ -294,15 +321,183 @@ export class QuranTrackingEngine {
     return result;
   }
 
+  async initializeModelOnStartup(): Promise<void> {
+    if (this.modelManager.loadedModel) {
+      this.modelDownload = {
+        ...this.modelDownload,
+        state: 'ready',
+        percent: 100,
+        modelVersion: this.modelManager.loadedModel.version,
+        errorMessage: null,
+      };
+      this.uiStatus = 'ready';
+      this.emit();
+      return;
+    }
+
+    this.modelDownload = {
+      ...this.modelDownload,
+      state: 'checking',
+      errorMessage: null,
+    };
+    this.uiStatus = 'loading';
+    this.error = null;
+    this.loadingLabel = 'جارٍ التحقق من وجود النموذج على الجهاز...';
+    this.emit();
+
+    try {
+      const storage = await this.modelManager.checkModelStorage();
+      if (!storage.installed) {
+        // Do NOT silently download ~55.5 MB on a brand-new device.
+        // Present the explicit Model Download Card when the user taps Mic.
+        this.modelDownload = {
+          state: 'needs_download',
+          bytesDone: 0,
+          bytesTotal: 0,
+          percent: 0,
+          storedBytes: 0,
+          modelVersion: null,
+          errorMessage: null,
+        };
+        this.uiStatus = 'idle';
+        this.loadingLabel = 'يتطلب تنزيل النموذج الصوتي';
+        this.downloadProgress = 0;
+        this.emit();
+        return;
+      }
+
+      // Already stored locally: open & warm immediately for instant mic start.
+      this.modelDownload = {
+        ...this.modelDownload,
+        state: 'warming',
+        storedBytes: storage.storedBytes,
+        modelVersion: storage.version,
+        percent: 100,
+        errorMessage: null,
+      };
+      this.emit();
+      await this.ensureReady();
+    } catch (err) {
+      const formatted = formatSdkErrorAr(err);
+      this.error = formatted;
+      this.uiStatus = 'error';
+      this.modelDownload = {
+        ...this.modelDownload,
+        state: 'error',
+        errorMessage: formatted.message,
+      };
+      this.loadingLabel = 'تعذر تجهيز النموذج';
+      this.emit();
+    }
+  }
+
+  async startModelDownload(): Promise<boolean> {
+    if (this.modelManager.loadedModel) {
+      this.modelDownload = {
+        ...this.modelDownload,
+        state: 'ready',
+        percent: 100,
+        modelVersion: this.modelManager.loadedModel.version,
+        errorMessage: null,
+      };
+      this.uiStatus = 'ready';
+      this.emit();
+      return true;
+    }
+
+    if (this.activeDownloadPromise) {
+      await this.activeDownloadPromise;
+      return this.modelDownload.state === 'ready';
+    }
+
+    this.error = null;
+    this.uiStatus = 'loading';
+    this.loadingLabel = 'جارٍ تنزيل النموذج الصوتي...';
+    this.downloadProgress = 0;
+    this.modelDownload = {
+      ...this.modelDownload,
+      state: 'downloading',
+      bytesDone: 0,
+      bytesTotal: 0,
+      percent: 0,
+      errorMessage: null,
+    };
+    this.emit();
+
+    const job = (async () => {
+      try {
+        const res = await this.modelManager.downloadModel((p) => {
+          this.downloadProgress = p.percent;
+          this.loadingLabel =
+            p.stage === 'warming'
+              ? 'جارٍ التحقق وتهيئة المحرك الصوتي...'
+              : 'جارٍ تنزيل النموذج الصوتي...';
+          this.modelDownload = {
+            ...this.modelDownload,
+            state: p.stage,
+            bytesDone: p.bytesDone,
+            bytesTotal: p.bytesTotal,
+            percent: p.percent,
+            errorMessage: null,
+          };
+          this.emit();
+        });
+
+        this.uiStatus = 'ready';
+        this.loadingLabel = 'جاهز للتلاوة';
+        this.downloadProgress = 100;
+        this.modelInfo = this.modelManager.modelInfo;
+        this.sampleClips = this.modelManager.sampleClips;
+        this.diagnosis = this.modelManager.diagnosis;
+        this.modelDownload = {
+          state: 'ready',
+          bytesDone: res.storedBytes,
+          bytesTotal: res.storedBytes,
+          percent: 100,
+          storedBytes: res.storedBytes,
+          modelVersion: res.model.version,
+          errorMessage: null,
+        };
+        this.emit();
+      } catch (err) {
+        const formatted = formatSdkErrorAr(err);
+        this.error = formatted;
+        this.uiStatus = 'error';
+        this.loadingLabel = 'تعذر تنزيل النموذج';
+        this.modelDownload = {
+          ...this.modelDownload,
+          state: 'error',
+          errorMessage: formatted.message,
+        };
+        this.emit();
+      } finally {
+        this.activeDownloadPromise = null;
+      }
+    })();
+
+    this.activeDownloadPromise = job;
+    await job;
+    return this.modelDownload.state === 'ready';
+  }
+
   async ensureReady() {
     if (this.modelManager.loadedClient && this.modelManager.loadedModel) {
-      this.uiStatus = 'ready';
-      this.loadingLabel = 'جاهز للتلاوة';
-      this.downloadProgress = 100;
-      this.modelInfo = this.modelManager.modelInfo;
-      this.sampleClips = this.modelManager.sampleClips;
-      this.diagnosis = this.modelManager.diagnosis;
-      this.emit();
+      if (this.uiStatus !== 'ready' || this.modelDownload.state !== 'ready') {
+        this.uiStatus = 'ready';
+        this.loadingLabel = 'جاهز للتلاوة';
+        this.downloadProgress = 100;
+        this.modelInfo = this.modelManager.modelInfo;
+        this.sampleClips = this.modelManager.sampleClips;
+        this.diagnosis = this.modelManager.diagnosis;
+        this.modelDownload = {
+          ...this.modelDownload,
+          state: 'ready',
+          percent: 100,
+          modelVersion: this.modelManager.loadedModel.version,
+          errorMessage: null,
+        };
+        this.emit();
+      }
       return {
         client: this.modelManager.loadedClient,
         model: this.modelManager.loadedModel,
@@ -312,7 +507,12 @@ export class QuranTrackingEngine {
     this.uiStatus = 'loading';
     this.error = null;
     this.loadingLabel = 'جاري تهيئة بيئة المعالجة...';
-    this.downloadProgress = 15;
+    this.downloadProgress = Math.max(this.downloadProgress, 15);
+    this.modelDownload = {
+      ...this.modelDownload,
+      state: 'warming',
+      errorMessage: null,
+    };
     this.emit();
 
     try {
@@ -323,12 +523,24 @@ export class QuranTrackingEngine {
       this.modelInfo = this.modelManager.modelInfo;
       this.sampleClips = this.modelManager.sampleClips;
       this.diagnosis = this.modelManager.diagnosis;
+      this.modelDownload = {
+        ...this.modelDownload,
+        state: 'ready',
+        percent: 100,
+        modelVersion: res.model.version,
+        errorMessage: null,
+      };
       this.emit();
       return res;
     } catch (err) {
       const formatted = formatSdkErrorAr(err);
       this.error = formatted;
       this.uiStatus = 'error';
+      this.modelDownload = {
+        ...this.modelDownload,
+        state: 'error',
+        errorMessage: formatted.message,
+      };
       this.loadingLabel = 'تعذر تجهيز النموذج';
       this.emit();
       throw err;
@@ -791,7 +1003,14 @@ export class QuranTrackingEngine {
     verses?: EngineVerseLike[];
     from?: TajweedClip;
   }): Promise<{ text: string; diagnosis: TajweedDiagnosis | null } | null> {
-    if (this.listening || this.evaluating) return null;
+    if (this.listening || this.evaluating || this.startingTake) return null;
+
+    // Never open the microphone before the local model is installed on the device.
+    if (!opts.from && !this.modelManager.loadedModel && this.modelDownload.state === 'needs_download') {
+      return null;
+    }
+
+    this.startingTake = true;
     await this.modelManager.closeActiveSession();
 
     const startWord = opts.startWordIndex ?? 0;
@@ -819,18 +1038,14 @@ export class QuranTrackingEngine {
     try {
       this.modelManager.prepareTakeFlags();
       if (!opts.from) {
-        this.modelManager.unlockAudioGesture();
-        this.evaluating = true;
         this.activeSource = 'mic';
-        this.emit();
       }
 
       const warmModel = this.modelManager.loadedModel;
       const micPromise = opts.from ? Promise.resolve(null) : this.modelManager.openMicrophone();
-      const readyPromise = this.ensureReady();
-      const warmRefPromise = warmModel
-        ? this.referenceManager.loadSingleAyahReference(warmModel, opts.surah, opts.ayah, opts.verses)
-        : null;
+      const readyPromise = warmModel
+        ? Promise.resolve({ client: this.modelManager.loadedClient!, model: warmModel })
+        : this.ensureReady();
 
       const [mic, { model }] = await Promise.all([micPromise, readyPromise]);
       if (mic) this.modelManager.attachMic(mic);
@@ -839,33 +1054,7 @@ export class QuranTrackingEngine {
         this.modelManager.releaseMic();
         this.listening = false;
         this.evaluating = false;
-        this.activeSource = null;
-        this.emit();
-        return null;
-      }
-
-      const primaryRef = warmRefPromise
-        ? await warmRefPromise
-        : await this.referenceManager.loadSingleAyahReference(
-            model,
-            opts.surah,
-            opts.ayah,
-            opts.verses,
-          );
-      const initialEntries: CachedAyahReference[] = [];
-      if (primaryRef) initialEntries.push(primaryRef);
-
-      const maxAyah =
-        opts.verses && opts.verses.length > 0 ? opts.verses[opts.verses.length - 1].ayah : opts.ayah;
-      for (let a = opts.ayah + 1; a <= Math.min(maxAyah, opts.ayah + 9); a++) {
-        const cached = this.referenceManager.getCached(opts.surah, a);
-        if (cached) initialEntries.push(cached);
-      }
-
-      if (this.stopRequested || this.modelManager.isCancelledBeforeOpen()) {
-        this.modelManager.releaseMic();
-        this.listening = false;
-        this.evaluating = false;
+        this.startingTake = false;
         this.activeSource = null;
         this.emit();
         return null;
@@ -888,26 +1077,46 @@ export class QuranTrackingEngine {
         );
       };
 
+      const maxAyah =
+        opts.verses && opts.verses.length > 0 ? opts.verses[opts.verses.length - 1].ayah : opts.ayah;
+
+      // Fast path: assemble timeline synchronously from cached references when warm
+      // so model.session() opens IMMEDIATELY with zero network wait!
+      const cachedInitialEntries: CachedAyahReference[] = [];
+      for (let a = opts.ayah; a <= Math.min(maxAyah, opts.ayah + 9); a++) {
+        const cached = this.referenceManager.getCached(opts.surah, a);
+        if (cached) cachedInitialEntries.push(cached);
+      }
+
       this.displayCountByAyah.clear();
       this.refCountByAyah.clear();
-      this.timeline = applyEntriesToTimeline(initialEntries);
-
-      const initAlign = createInitialAlignState(this.timeline, opts.ayah, startWord);
-      this.alignState = initAlign;
       this.lastActivityAtMs = Date.now();
       this.lastTokenSignature = '';
-      this.tracking = this.toDisplayTrackingSnapshot(initAlign);
 
-      void this.referenceManager
-        .loadAyahReferencesForRange(model, opts.surah, opts.ayah, opts.verses)
-        .then((fullEntries) => {
-          if (this.stopRequested || this.modelManager.isCancelledBeforeOpen() || fullEntries.length === 0) return;
-          const expanded = fullEntries.filter((e) => e.ayah >= opts.ayah);
-          if (expanded.length > initialEntries.length) {
-            this.timeline = applyEntriesToTimeline(expanded);
-          }
-        });
+      if (cachedInitialEntries.some((e) => e.ayah === opts.ayah)) {
+        this.timeline = applyEntriesToTimeline(cachedInitialEntries);
+        const initAlign = createInitialAlignState(this.timeline, opts.ayah, startWord);
+        this.alignState = initAlign;
+        this.tracking = this.toDisplayTrackingSnapshot(initAlign);
+      } else {
+        this.timeline = null;
+        this.alignState = null;
+        this.tracking = {
+          activeAyah: opts.ayah,
+          activeWordIndex: startWord,
+          activeWordKey: `${opts.ayah}:${startWord}`,
+          subwordProgress: 0.12,
+          estimatedTransitionMs: 115,
+          phonemesPerSec: null,
+          skippedWordKeys: [],
+          committedWords: {},
+          lastActivityAtMs: this.lastActivityAtMs,
+          reanchored: false,
+          visitedAyahs: [opts.ayah],
+        };
+      }
 
+      // Start session right away without waiting on reference download/fetch!
       const session = await this.modelManager.startSession({
         model,
         mic,
@@ -919,6 +1128,7 @@ export class QuranTrackingEngine {
         await this.modelManager.cancelTake();
         this.listening = false;
         this.evaluating = false;
+        this.startingTake = false;
         this.activeSource = null;
         this.emit();
         return null;
@@ -929,10 +1139,36 @@ export class QuranTrackingEngine {
         ? this.modelManager.pumpMicrophone(mic, session)
         : Promise.resolve();
 
+      this.startingTake = false;
       this.evaluating = false;
       this.listening = true;
       this.activeSource = opts.from ? 'clip' : 'mic';
       this.emit();
+
+      // Hydrate or expand phonetic references in parallel while mic is already listening
+      if (!this.timeline) {
+        void this.referenceManager
+          .loadSingleAyahReference(model, opts.surah, opts.ayah, opts.verses)
+          .then((primaryRef) => {
+            if (!primaryRef || this.stopRequested || !this.listening) return;
+            if (!this.timeline) {
+              this.timeline = applyEntriesToTimeline([primaryRef]);
+              this.alignState = createInitialAlignState(this.timeline, opts.ayah, startWord);
+            }
+          });
+      }
+      void this.referenceManager
+        .loadAyahReferencesForRange(model, opts.surah, opts.ayah, opts.verses)
+        .then((fullEntries) => {
+          if (this.stopRequested || this.modelManager.isCancelledBeforeOpen() || fullEntries.length === 0) return;
+          const expanded = fullEntries.filter((e) => e.ayah >= opts.ayah);
+          if (expanded.length > cachedInitialEntries.length) {
+            this.timeline = applyEntriesToTimeline(expanded);
+            if (!this.alignState) {
+              this.alignState = createInitialAlignState(this.timeline, opts.ayah, startWord);
+            }
+          }
+        });
 
       let latestText = '';
       for await (const chunk of session.chunks) {
@@ -1021,11 +1257,14 @@ export class QuranTrackingEngine {
       this.error = formatted;
       this.listening = false;
       this.evaluating = false;
+      this.startingTake = false;
       this.activeSource = null;
       this.modelManager.releaseMic();
       await this.modelManager.cancelTake();
       this.emit();
       return null;
+    } finally {
+      this.startingTake = false;
     }
   }
 
@@ -1077,6 +1316,7 @@ export class QuranTrackingEngine {
 
   async cancel(): Promise<void> {
     this.stopRequested = true;
+    this.startingTake = false;
     this.modelManager.markCancelBeforeOpen();
     await this.modelManager.cancelTake();
     this.listening = false;

@@ -324,3 +324,105 @@ test('QuranTrackingEngine enables error/tajweed checks by default and transition
   assert.equal(engine.getSnapshot().evaluating, false);
 });
 
+test('QuranTrackingEngine gates mic startup on needs_download when model is not stored locally and downloads explicitly via startModelDownload()', async () => {
+  const calJson = loadVectorCalibration();
+  let modelCalls = 0;
+  let prefetchCalls = 0;
+  let micOpened = false;
+  let storedAfterDownload = false;
+  const observedStates: string[] = [];
+  const observedPercents: number[] = [];
+
+  const fakeModel = {
+    id: 'test-model',
+    version: '4.1.5-local',
+    defaultContext: 'c32_l64',
+    contexts: ['c32_l64'],
+    chunkMs: () => 320,
+    heads: [{ name: 'log_probs' }, { name: 'inter1_log_probs' }, { name: 'timing_log_probs' }],
+    sampleClips: [],
+    backend: { name: 'cpu' },
+    tokens: { name: (id: number) => `t${id}` },
+    calibration: {
+      sha256: 'abc123def456',
+      contexts: Object.keys(calJson.contexts),
+      json: calJson,
+    },
+    reference: {
+      isDownloaded: true,
+      fetch: async () => {},
+      units: async () => ({ units: [3, 32], words: [0, 0], wordCount: 1 }),
+      words: async () => [],
+      crossAyah: async () => undefined,
+    },
+    session: () => ({
+      chunks: (async function* () {})(),
+      push: () => {},
+      finish: async () => new Map(),
+      cancel: async () => {},
+      reportRecited: () => {},
+    }),
+  } as unknown as TajweedModel;
+
+  const fakeClient = {
+    storage: async () => ({
+      models: storedAfterDownload ? [{ version: '4.1.5-local', build: '1', bytes: 58_000_000 }] : [],
+      sharingQueueBytes: 0,
+    }),
+    prefetch: async (opts?: { onProgress?: (p: { bytesDone: number; bytesTotal: number }) => void }) => {
+      prefetchCalls++;
+      opts?.onProgress?.({ bytesDone: 29_000_000, bytesTotal: 58_000_000 });
+      opts?.onProgress?.({ bytesDone: 58_000_000, bytesTotal: 58_000_000 });
+      storedAfterDownload = true;
+      return { bytesDone: 58_000_000, bytesTotal: 58_000_000, complete: true };
+    },
+    model: async () => {
+      modelCalls++;
+      return fakeModel;
+    },
+    diagnose: async () => null,
+  } as unknown as TajweedClient;
+
+  const engine = new QuranTrackingEngine({
+    key: 'qlk_v1_test',
+    clientFactory: async () => fakeClient,
+    micFactory: async () => {
+      micOpened = true;
+      return {
+        sampleRate: 16000,
+        samples: async function* () {},
+        close: () => {},
+      };
+    },
+  });
+
+  const unsub = engine.subscribe(() => {
+    const md = engine.getSnapshot().modelDownload;
+    observedStates.push(md.state);
+    observedPercents.push(md.percent);
+  });
+
+  await engine.initializeModelOnStartup();
+  assert.equal(engine.getSnapshot().modelDownload.state, 'needs_download');
+  assert.equal(modelCalls, 0, 'must NOT silently download/load model on fresh device');
+
+  // Attempting to open mic while needs_download must return null without opening mic
+  const blockedTake = await engine.runTake({ surah: 1, ayah: 1, verses: [{ ayah: 1, text: 'بِسْمِ' }] });
+  assert.equal(blockedTake, null);
+  assert.equal(micOpened, false, 'mic must NOT open before model is installed');
+
+  // Explicit download via ModelDownloadDialog
+  const ok = await engine.startModelDownload();
+  assert.equal(ok, true);
+  assert.equal(prefetchCalls, 1);
+  assert.equal(modelCalls, 1);
+  assert.equal(engine.getSnapshot().modelDownload.state, 'ready');
+  assert.equal(engine.getSnapshot().modelDownload.storedBytes, 58_000_000);
+  assert.equal(engine.getSnapshot().status, 'ready');
+  assert.ok(observedStates.includes('downloading'));
+  assert.ok(observedStates.includes('warming'));
+  assert.ok(observedPercents.includes(50), 'live byte progress must emit intermediate 50%');
+
+  unsub();
+});
+

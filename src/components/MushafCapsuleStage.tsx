@@ -237,7 +237,6 @@ export function MushafCapsuleStage({
 
   const subwordProgress = tracking?.subwordProgress ?? (listening ? 0.14 : 1);
   const liveCommitted = tracking?.committedWords ?? {};
-  const skippedSet = useMemo(() => new Set(tracking?.skippedWordKeys ?? []), [tracking]);
   const renderQcfMode = Boolean(qcfFontLoaded && qcfFontFamily && qcfPageLayout);
 
   const updateCapsulePosition = useMemo(() => {
@@ -367,11 +366,14 @@ export function MushafCapsuleStage({
       return;
     }
     if (awaitAutoSurfaceRef.current && masterySummary && masterySummary.weakSpots.length > 0) {
+      awaitAutoSurfaceRef.current = false;
+      // In Hifdh mode, the dedicated HifdhSummaryCard owns post-take review cleanly
+      // without overlapping popovers.
+      if (hifdhMode) return;
       const first = masterySummary.weakSpots.find((ws) =>
         verses.some((v) => v.ayah === ws.ayah),
       ) ?? masterySummary.weakSpots[0];
       if (first) {
-        awaitAutoSurfaceRef.current = false;
         setActivePopoverKey(first.wordKey);
         const el = wordRefs.current.get(first.wordKey);
         if (el) {
@@ -379,7 +381,7 @@ export function MushafCapsuleStage({
         }
       }
     }
-  }, [listening, masterySummary, verses]);
+  }, [hifdhMode, listening, masterySummary, verses]);
 
   const cancelLongPress = () => {
     if (longPressTimerRef.current !== null) {
@@ -547,10 +549,9 @@ export function MushafCapsuleStage({
                         const isFirstWordAnchor = loc?.wordIndex === 0;
                         const isHinted = wKey ? hintedKeys.has(wKey) : false;
                         const isRevealedByRecite = wKey
-                          ? revealedKeys.has(wKey) ||
-                            Boolean(liveStatus) ||
-                            Boolean(fb) ||
-                            (listening && skippedSet.has(wKey))
+                          ? listening
+                            ? revealedKeys.has(wKey) || liveStatus === 'matched'
+                            : revealedKeys.has(wKey) || liveStatus === 'matched' || Boolean(fb)
                           : false;
                         const isMasked =
                           Boolean(wKey) &&
@@ -742,8 +743,9 @@ export function MushafCapsuleStage({
 
                 const isFirstWordAnchor = tok.wordIndex === 0;
                 const isHinted = hintedKeys.has(wKey);
-                const isRevealedByRecite =
-                  revealedKeys.has(wKey) || Boolean(liveStatus) || Boolean(fb) || (listening && skippedSet.has(wKey));
+                const isRevealedByRecite = listening
+                  ? revealedKeys.has(wKey) || liveStatus === 'matched'
+                  : revealedKeys.has(wKey) || liveStatus === 'matched' || Boolean(fb);
                 const isMasked =
                   hifdhMode &&
                   !isRevealedByRecite &&

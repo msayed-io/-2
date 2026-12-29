@@ -356,6 +356,24 @@ export type EngineStatus =
   | 'paused'
   | 'error';
 
+export type ModelStorageState =
+  | 'checking'
+  | 'needs_download'
+  | 'downloading'
+  | 'warming'
+  | 'ready'
+  | 'error';
+
+export interface ModelDownloadInfo {
+  state: ModelStorageState;
+  bytesDone: number;
+  bytesTotal: number;
+  percent: number;
+  storedBytes: number;
+  modelVersion: string | null;
+  errorMessage: string | null;
+}
+
 export type WordVisualStatus = 'matched' | 'warning' | 'missed';
 export type LiveWordMatchStatus = WordVisualStatus;
 

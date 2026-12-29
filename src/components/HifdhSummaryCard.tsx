@@ -38,24 +38,33 @@ export function HifdhSummaryCard({ summary, onRetry, onClose }: HifdhSummaryCard
           </button>
         </div>
 
-        <div className="mt-4 grid grid-cols-3 gap-2.5 text-center">
-          <div className="rounded-xl bg-black/4 px-2 py-3 dark:bg-white/6">
-            <div className="tabular-nums text-xl font-bold">{toArabicIndic(summary.ayahsRecited)}</div>
-            <div className="mt-0.5 text-[11px] text-[#6B655B] dark:text-white/60">آيات مسمّعة</div>
-          </div>
-          <div className="rounded-xl bg-[#1B7A54]/10 px-2 py-3 dark:bg-[#34D399]/12">
-            <div className="tabular-nums text-xl font-bold text-[#14533B] dark:text-[#6EE7B7]">
+        <div className="mt-4 grid grid-cols-4 gap-2 text-center">
+          <div className="rounded-xl bg-[#1B7A54]/10 px-1.5 py-3 dark:bg-[#34D399]/12">
+            <div className="tabular-nums text-lg font-bold text-[#14533B] dark:text-[#6EE7B7]">
               {toArabicIndic(summary.accuracyPct)}٪
             </div>
-            <div className="mt-0.5 text-[11px] text-[#14533B]/80 dark:text-[#6EE7B7]/80">حفظ صحيح</div>
+            <div className="mt-0.5 text-[10px] text-[#14533B]/85 dark:text-[#6EE7B7]/85">الدرجة</div>
           </div>
-          <div className="rounded-xl bg-[#3B82F6]/10 px-2 py-3 dark:bg-[#60A5FA]/14">
-            <div className="tabular-nums text-xl font-bold text-[#1D4ED8] dark:text-[#93C5FD]">
-              {toArabicIndic(summary.hintsCount)}
+          <div className="rounded-xl bg-black/4 px-1.5 py-3 dark:bg-white/6">
+            <div className="tabular-nums text-lg font-bold">{toArabicIndic(summary.matchedCount)}</div>
+            <div className="mt-0.5 text-[10px] text-[#6B655B] dark:text-white/60">إتقان</div>
+          </div>
+          <div className="rounded-xl bg-[#D97706]/10 px-1.5 py-3 dark:bg-[#FBBF24]/12">
+            <div className="tabular-nums text-lg font-bold text-[#92400E] dark:text-[#FCD34D]">
+              {toArabicIndic(summary.tajweedWarningsCount)}
             </div>
-            <div className="mt-0.5 text-[11px] text-[#1D4ED8]/80 dark:text-[#93C5FD]/80">تلميحات</div>
+            <div className="mt-0.5 text-[10px] text-[#92400E]/85 dark:text-[#FCD34D]/85">تجويد/تشكيل</div>
+          </div>
+          <div className="rounded-xl bg-[#DC2626]/10 px-1.5 py-3 dark:bg-[#F87171]/12">
+            <div className="tabular-nums text-lg font-bold text-[#991B1B] dark:text-[#FCA5A5]">
+              {toArabicIndic(summary.missedCount + summary.hintsCount)}
+            </div>
+            <div className="mt-0.5 text-[10px] text-[#991B1B]/85 dark:text-[#FCA5A5]/85">أخطاء وتلميح</div>
           </div>
         </div>
+        <p className="mt-2.5 text-center text-[11px] text-[#6B655B] dark:text-white/55">
+          آيات مسمّعة: {toArabicIndic(summary.ayahsRecited)} · كلمات مقيّمة: {toArabicIndic(summary.totalEvaluatedWords)} · تلميحات: {toArabicIndic(summary.hintsCount)}
+        </p>
 
         {summary.reviewItems.length > 0 ? (
           <div className="mt-4">

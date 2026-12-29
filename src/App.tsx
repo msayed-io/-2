@@ -13,6 +13,7 @@ import {
 import { BottomControlCapsule } from './components/BottomControlCapsule';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { HifdhSummaryCard } from './components/HifdhSummaryCard';
+import { ModelDownloadDialog } from './components/ModelDownloadDialog';
 import { MushafCapsuleStage } from './components/MushafCapsuleStage';
 import { MushafFontsDialog } from './components/MushafFontsDialog';
 import { SurahIndexView } from './components/SurahIndexView';
@@ -49,7 +50,7 @@ import {
   type ReciterId,
 } from './services/quranAudioService';
 
-type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'fonts';
+type ActiveSheet = 'none' | 'surahs' | 'rules' | 'settings' | 'fonts' | 'model';
 
 export default function App() {
   const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
@@ -156,7 +157,8 @@ export default function App() {
       let changed = false;
       const next = new Set(prev);
       for (const k of keys) {
-        if (!next.has(k)) {
+        // Strict Hifdh masking: only reveal words live when genuinely matched.
+        if (committed[k] === 'matched' && !next.has(k)) {
           next.add(k);
           changed = true;
         }
@@ -451,6 +453,11 @@ export default function App() {
       return;
     }
     if (sdk.evaluating) return;
+    if (sdk.modelDownload.state !== 'ready') {
+      ayahAudio.stop();
+      setActiveSheet('model');
+      return;
+    }
     ayahAudio.stop();
     const startWord =
       sdk.tracking?.activeAyah === selectedAyah ? sdk.tracking.activeWordIndex : 0;
@@ -459,6 +466,10 @@ export default function App() {
 
   const handleRetryHifdh = () => {
     ayahAudio.stop();
+    if (sdk.modelDownload.state !== 'ready') {
+      setActiveSheet('model');
+      return;
+    }
     sdk.clearFeedback();
     resetHifdhSession();
     setSelectedAyah(1);
@@ -577,6 +588,10 @@ export default function App() {
           }}
           onRetryFromWord={(ayah, wordIndex) => {
             ayahAudio.stop();
+            if (sdk.modelDownload.state !== 'ready') {
+              setActiveSheet('model');
+              return;
+            }
             setExplicitPage(null);
             setSelectedAyah(ayah);
             void sdk.startMic(selectedSurah, ayah, verses, wordIndex);
@@ -721,6 +736,15 @@ export default function App() {
         />
       )}
 
+      {/* Local Voice Model Download & Warm-up Dialog */}
+      {activeSheet === 'model' && (
+        <ModelDownloadDialog
+          info={sdk.modelDownload}
+          onStartDownload={() => void sdk.startModelDownload()}
+          onClose={() => setActiveSheet('none')}
+        />
+      )}
+
       {/* Tajweed Rules Sheet */}
       {activeSheet === 'rules' && (
         <SheetOverlay title="مراجع أحكام التجويد" onClose={() => setActiveSheet('none')}>
@@ -853,6 +877,36 @@ export default function App() {
                 >
                   <Download className="h-3.5 w-3.5" />
                   <span>إدارة الخطوط</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/8 pt-3 text-xs dark:border-white/10">
+                <div>
+                  <span className="font-semibold">النموذج الصوتي المحلي</span>
+                  <p className="text-[11px] text-[#6B655B] dark:text-white/55">
+                    {sdk.modelDownload.state === 'ready'
+                      ? 'جاهز محلياً للعمل الفوري بدون إنترنت'
+                      : sdk.modelDownload.state === 'downloading'
+                        ? `جارٍ التنزيل (${Math.round(sdk.modelDownload.percent)}%)`
+                        : sdk.modelDownload.state === 'warming'
+                          ? 'جارٍ التثبيت والتهيئة في الذاكرة...'
+                          : sdk.modelDownload.state === 'checking'
+                            ? 'جارٍ الفحص...'
+                            : sdk.modelDownload.state === 'error'
+                              ? 'تعذر التحميل أو الإعداد'
+                              : 'غير منزّل محلياً (~٥٥٫٥ م.ب)'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="open-model-dialog-btn"
+                  onClick={() => setActiveSheet('model')}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-black/12 px-3 py-1.5 text-xs font-medium hover:bg-black/5 dark:border-white/15 dark:hover:bg-white/10"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>
+                    {sdk.modelDownload.state === 'ready' ? 'إدارة النموذج' : 'تنزيل النموذج'}
+                  </span>
                 </button>
               </div>
 

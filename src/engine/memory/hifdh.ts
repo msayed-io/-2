@@ -23,8 +23,12 @@ export interface HifdhReviewItem {
 export interface HifdhSessionSummary {
   ayahsRecited: number;
   totalEvaluatedWords: number;
+  matchedCount: number;
   recalledWithoutHint: number;
   hintsCount: number;
+  tajweedWarningsCount: number;
+  missedCount: number;
+  /** Legacy combined alert count (tajweed warnings + missed/skipped words). */
   warningsCount: number;
   accuracyPct: number;
   reviewItems: HifdhReviewItem[];
@@ -90,41 +94,80 @@ export function buildHifdhSummary(params: {
   const { verses, visitedAyahs, revealedKeys, hintedKeys, wordFeedbackByKey } = params;
 
   const wordTextMap = new Map<string, string>();
+  const wordsByAyah = new Map<number, number[]>();
   const touchedAyahs = new Set<number>(visitedAyahs);
 
-  for (const key of revealedKeys) {
+  const registerKey = (key: string) => {
     const ayahNum = Number(key.split(':')[0]);
-    if (Number.isFinite(ayahNum)) touchedAyahs.add(ayahNum);
-  }
-  for (const key of hintedKeys) {
-    const ayahNum = Number(key.split(':')[0]);
-    if (Number.isFinite(ayahNum)) touchedAyahs.add(ayahNum);
-  }
-  for (const key of Object.keys(wordFeedbackByKey)) {
-    const ayahNum = Number(key.split(':')[0]);
-    if (Number.isFinite(ayahNum)) touchedAyahs.add(ayahNum);
-  }
+    if (Number.isFinite(ayahNum) && ayahNum > 0) touchedAyahs.add(ayahNum);
+  };
+  for (const key of revealedKeys) registerKey(key);
+  for (const key of hintedKeys) registerKey(key);
+  for (const key of Object.keys(wordFeedbackByKey)) registerKey(key);
 
   for (const v of verses) {
     if (!touchedAyahs.has(v.ayah)) continue;
     const parsed = tokenizeUthmaniAyah(v.text);
+    const idxs: number[] = [];
     for (const tok of parsed.tokens) {
       if (tok.kind === 'word' && tok.wordIndex !== null) {
         wordTextMap.set(`${v.ayah}:${tok.wordIndex}`, tok.text);
+        idxs.push(tok.wordIndex);
       }
     }
+    wordsByAyah.set(v.ayah, idxs);
   }
 
+  // Gather every explicitly known word coordinate first
   const allEvaluatedKeys = new Set<string>([
     ...revealedKeys,
     ...hintedKeys,
     ...Object.keys(wordFeedbackByKey),
   ]);
 
+  // Determine the furthest ayah & word reached so we penalize skipped words
+  // *inside* the recited span without unfairly counting untouched trailing ayahs
+  // or the unread tail of the final ayah if the reciter stopped manually.
+  let maxTouchedAyah = -1;
+  const maxWordInAyah = new Map<number, number>();
+  for (const key of allEvaluatedKeys) {
+    const [aStr, wStr] = key.split(':');
+    const a = Number(aStr);
+    const w = Number(wStr);
+    if (!Number.isFinite(a) || !Number.isFinite(w)) continue;
+    if (a > maxTouchedAyah) maxTouchedAyah = a;
+    const prev = maxWordInAyah.get(a) ?? -1;
+    if (w > prev) maxWordInAyah.set(a, w);
+  }
+
+  // Include every skipped/unrecited word gap inside completed earlier ayahs
+  // and up through the furthest word reached in the final ayah.
+  const skippedGapKeys = new Set<string>();
+  for (const a of Array.from(touchedAyahs).sort((x, y) => x - y)) {
+    const wordIndices = wordsByAyah.get(a);
+    if (!wordIndices || wordIndices.length === 0) continue;
+    const furthestInThisAyah =
+      a < maxTouchedAyah
+        ? wordIndices[wordIndices.length - 1]
+        : (maxWordInAyah.get(a) ?? -1);
+    if (furthestInThisAyah < 0) continue;
+
+    for (const wIdx of wordIndices) {
+      if (wIdx > furthestInThisAyah) break;
+      const key = `${a}:${wIdx}`;
+      if (!allEvaluatedKeys.has(key)) {
+        allEvaluatedKeys.add(key);
+        skippedGapKeys.add(key);
+      }
+    }
+  }
+
+  let matchedCount = 0;
   let hintsCount = 0;
-  let warningsCount = 0;
+  let tajweedWarningsCount = 0;
   let missedCount = 0;
   let recalledWithoutHint = 0;
+  let weightedScore = 0;
   const reviewItems: HifdhReviewItem[] = [];
 
   const sortedKeys = Array.from(allEvaluatedKeys).sort((a, b) => {
@@ -140,6 +183,7 @@ export function buildHifdhSummary(params: {
     const text = wordTextMap.get(key) ?? '';
     const fb = wordFeedbackByKey[key];
     const isHinted = hintedKeys.has(key);
+    const isSkippedGap = skippedGapKeys.has(key);
 
     if (isHinted) {
       hintsCount++;
@@ -151,7 +195,7 @@ export function buildHifdhSummary(params: {
         reason: 'hint',
         detailAr: 'كُشفت عبر تلميح يدوي',
       });
-    } else if (fb?.status === 'missed') {
+    } else if (isSkippedGap || fb?.status === 'missed') {
       missedCount++;
       reviewItems.push({
         wordKey: key,
@@ -159,11 +203,16 @@ export function buildHifdhSummary(params: {
         wordIndex,
         text,
         reason: 'missed',
-        detailAr: fb.notes[0]?.titleAr ?? 'موضع للمراجعة أو التخطي',
+        detailAr: isSkippedGap
+          ? 'تخطي أو نسيان الكلمة'
+          : (fb?.notes[0]?.titleAr ?? 'موضع للمراجعة أو التخطي'),
       });
     } else if (fb?.status === 'warning') {
-      warningsCount++;
+      // Recalled without a hint, but calibrated evaluation flagged a harakat/tajweed slip:
+      // award partial credit (0.5) so mistakes genuinely lower the strict final grade.
+      tajweedWarningsCount++;
       recalledWithoutHint++;
+      weightedScore += 0.5;
       reviewItems.push({
         wordKey: key,
         ayah,
@@ -173,7 +222,9 @@ export function buildHifdhSummary(params: {
         detailAr: fb.notes[0]?.titleAr ?? 'تنبيه تجويد أو تشكيل',
       });
     } else {
+      matchedCount++;
       recalledWithoutHint++;
+      weightedScore += 1;
     }
   }
 
@@ -181,14 +232,17 @@ export function buildHifdhSummary(params: {
   const accuracyPct =
     totalEvaluatedWords === 0
       ? 0
-      : Math.round((recalledWithoutHint / totalEvaluatedWords) * 100);
+      : Math.round((weightedScore / totalEvaluatedWords) * 100);
 
   return {
     ayahsRecited: touchedAyahs.size,
     totalEvaluatedWords,
+    matchedCount,
     recalledWithoutHint,
     hintsCount,
-    warningsCount: warningsCount + missedCount,
+    tajweedWarningsCount,
+    missedCount,
+    warningsCount: tajweedWarningsCount + missedCount,
     accuracyPct,
     reviewItems,
   };

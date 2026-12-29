@@ -3,6 +3,7 @@
  * software mute gate, origin check, diagnostics, and sample self-check manager.
  */
 
+import * as TajweedSdk from '@quran-lab/tajweedformer';
 import {
   TajweedClient,
   TajweedError,
@@ -248,6 +249,125 @@ export class TajweedModelManager {
     return chosen;
   }
 
+  async checkModelStorage(): Promise<{
+    installed: boolean;
+    storedBytes: number;
+    version: string | null;
+  }> {
+    const client = await this.getOrCreateClient();
+    this.client = client;
+
+    if (this.model) {
+      return {
+        installed: true,
+        storedBytes: 0,
+        version: this.model.version,
+      };
+    }
+
+    // In headless unit tests using clientFactory without storage(), assume installed
+    if (typeof client.storage !== 'function') {
+      return { installed: true, storedBytes: 0, version: null };
+    }
+
+    try {
+      const info = await client.storage();
+      const models = Array.isArray(info?.models) ? info.models : [];
+      const totalBytes = models.reduce(
+        (sum, m) => sum + (typeof m?.bytes === 'number' && Number.isFinite(m.bytes) ? m.bytes : 0),
+        0,
+      );
+      if (models.length > 0 && totalBytes > 0) {
+        return {
+          installed: true,
+          storedBytes: totalBytes,
+          version: models[0]?.version ?? null,
+        };
+      }
+      return { installed: false, storedBytes: 0, version: null };
+    } catch {
+      // Fallback: if storage check throws unexpectedly, inspect diagnose() model field
+      try {
+        const diag = await client.diagnose();
+        this._diagnosis = diag;
+        const diagModels = diag?.storage?.models ?? [];
+        const totalBytes = diagModels.reduce(
+          (sum, m) => sum + (typeof m?.bytes === 'number' && Number.isFinite(m.bytes) ? m.bytes : 0),
+          0,
+        );
+        if (diagModels.length > 0 && totalBytes > 0) {
+          return {
+            installed: true,
+            storedBytes: totalBytes,
+            version: diagModels[0]?.version ?? diag?.model?.version ?? null,
+          };
+        }
+      } catch {
+        // ignore fallback failure
+      }
+      return { installed: false, storedBytes: 0, version: null };
+    }
+  }
+
+  async downloadModel(
+    onProgress?: (p: {
+      stage: 'downloading' | 'warming';
+      bytesDone: number;
+      bytesTotal: number;
+      percent: number;
+    }) => void,
+  ): Promise<{ client: TajweedClient; model: TajweedModel; storedBytes: number }> {
+    const client = await this.getOrCreateClient();
+    this.client = client;
+
+    let lastDone = 0;
+    let lastTotal = 0;
+
+    if (typeof client.prefetch === 'function') {
+      this.setStatus('downloading');
+      const res = await client.prefetch({
+        onProgress: ({ bytesDone, bytesTotal }) => {
+          lastDone = Math.max(0, bytesDone || 0);
+          lastTotal = Math.max(0, bytesTotal || 0);
+          const pct = lastTotal > 0 ? Math.min(100, Math.round((lastDone / lastTotal) * 100)) : 0;
+          onProgress?.({
+            stage: 'downloading',
+            bytesDone: lastDone,
+            bytesTotal: lastTotal,
+            percent: pct,
+          });
+        },
+      });
+      lastDone = res?.bytesDone ?? lastDone;
+      lastTotal = res?.bytesTotal ?? lastTotal;
+    }
+
+    this.setStatus('warming');
+    onProgress?.({
+      stage: 'warming',
+      bytesDone: lastDone,
+      bytesTotal: lastTotal || lastDone,
+      percent: 100,
+    });
+
+    const ready = await this.ensureReady();
+    let storedBytes = lastTotal || lastDone;
+    if (typeof client.storage === 'function') {
+      try {
+        const info = await client.storage();
+        const bytes = (info?.models ?? []).reduce(
+          (sum, m) => sum + (typeof m?.bytes === 'number' && Number.isFinite(m.bytes) ? m.bytes : 0),
+          0,
+        );
+        if (bytes > 0) storedBytes = bytes;
+      } catch {
+        // keep lastTotal fallback
+      }
+    }
+
+    return { ...ready, storedBytes };
+  }
+
   async ensureReady(): Promise<{ client: TajweedClient; model: TajweedModel }> {
     if (this.client && this.model) {
       return { client: this.client, model: this.model };
@@ -257,7 +377,7 @@ export class TajweedModelManager {
     }
 
     const job = (async () => {
-      this.setStatus('initializing');
+      this.setStatus('warming');
       const client = await this.getOrCreateClient();
       this.client = client;
 
@@ -348,17 +468,15 @@ export class TajweedModelManager {
     }
   }
 
-  async openMicrophone(): Promise<MicHandle> {
+  openMicrophone(): Promise<MicHandle> {
     if (this.opts.micFactory) {
       return this.opts.micFactory();
     }
-    const sdk = (await import('@quran-lab/tajweedformer')) as unknown as {
-      Microphone?: { open(): Promise<MicHandle> };
-    };
-    if (!sdk.Microphone) {
-      throw new Error('واجهات الميكروفون متاحة فقط في بيئة المتصفح.');
+    const micApi = (TajweedSdk as { Microphone?: { open?: () => Promise<MicHandle> } }).Microphone;
+    if (typeof micApi?.open !== 'function') {
+      return Promise.reject(new Error('واجهات الميكروفون متاحة فقط في بيئة المتصفح.'));
     }
-    return sdk.Microphone.open();
+    return micApi.open();
   }
 
   prepareTakeFlags(): void {
@@ -486,27 +604,6 @@ export class TajweedModelManager {
     this.setEnergy(this.verseAudioPlaying ? 0 : hasSpeech ? 0.72 : 0.12);
   }
 
-  unlockAudioGesture(): void {
-    try {
-      if (this.opts.micFactory || typeof window === 'undefined') return;
-      const Ctor =
-        (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext })
-          .AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctor) return;
-      const probe = new Ctor({ latencyHint: 'interactive' });
-      if (probe.state === 'suspended' && typeof probe.resume === 'function') {
-        void probe.resume().catch(() => {});
-      }
-      if (typeof probe.close === 'function') {
-        window.setTimeout(() => {
-          void probe.close().catch(() => {});
-        }, 250);
-      }
-    } catch {
-      // ignore unlock errors
-    }
-  }
 
   async finishActiveSession(timeoutMs = 6000): Promise<any> {
     const s = this.activeSession;

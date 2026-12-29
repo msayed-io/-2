@@ -107,7 +107,7 @@ export function useTajweedSession() {
 
   useEffect(() => {
     void engine.runOriginCheck();
-    void engine.ensureReady().catch(() => {});
+    void engine.initializeModelOnStartup();
 
     const onVisibility = () => {
       if (document.hidden && engine.getSnapshot().listening) {
@@ -218,6 +218,7 @@ export function useTajweedSession() {
   const cancel = useCallback(() => engine.cancel(), [engine]);
   const refreshDiagnosis = useCallback(() => engine.refreshDiagnosis(), [engine]);
   const retryInit = useCallback(() => engine.ensureReady(), [engine]);
+  const startModelDownload = useCallback(() => engine.startModelDownload(), [engine]);
   const setVerseAudioPlaying = useCallback(
     (playing: boolean) => engine.setVerseAudioPlaying(playing),
     [engine],
@@ -246,6 +247,7 @@ export function useTajweedSession() {
     readinessLabelAr: snap.readinessLabelAr,
     loadingLabel: snap.loadingLabel,
     downloadProgress: snap.downloadProgress,
+    modelDownload: snap.modelDownload,
     error: snap.error,
     originCheck: snap.originCheck,
     diagnosis: snap.diagnosis,
@@ -284,6 +286,7 @@ export function useTajweedSession() {
     cancel,
     refreshDiagnosis,
     retryInit,
+    startModelDownload,
     audioEnergyRef,
   };
 }
