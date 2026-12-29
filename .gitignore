@@ -9,3 +9,7 @@ coverage/
 .env*
 !.env.example
 .agents/skills/quranlab-sdk/quranlab-sdk.checked
+
+# Generated AI Studio artifacts
+.aistudio/
+public/assets/aistudio/
