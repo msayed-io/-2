@@ -139,9 +139,21 @@ export function getAyahAudioUrls(
   return urls;
 }
 
+/**
+ * Coordination with the recitation engine: the engine's rule is «no audio while listening».
+ * `onBeforePlay` runs before a reciter clip starts (it may end the open microphone take and
+ * returns a promise that resolves once the take is closed); `onPlaybackStopped` runs when the
+ * clip ends, is stopped by the user, or fails, so listening can resume cleanly.
+ */
+export interface AyahAudioHooks {
+  onBeforePlay?: () => void | Promise<void>;
+  onPlaybackStopped?: (reason: 'ended' | 'stopped' | 'error') => void;
+}
+
 export function useAyahAudioPlayer(
   chapters: readonly ChapterMeta[],
   reciterId: ReciterId,
+  hooks?: AyahAudioHooks,
 ) {
   const [playingAyahKey, setPlayingAyahKey] = useState<string | null>(null);
   const [loadingAyahKey, setLoadingAyahKey] = useState<string | null>(null);
@@ -150,6 +162,12 @@ export function useAyahAudioPlayer(
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeKeyRef = useRef<string | null>(null);
   const fallbackQueueRef = useRef<string[]>([]);
+  const hooksRef = useRef<AyahAudioHooks | undefined>(hooks);
+  hooksRef.current = hooks;
+
+  const notifyPlaybackStopped = useCallback((reason: 'ended' | 'stopped' | 'error') => {
+    hooksRef.current?.onPlaybackStopped?.(reason);
+  }, []);
 
   const cleanupAudio = useCallback(() => {
     const el = audioRef.current;
@@ -165,12 +183,14 @@ export function useAyahAudioPlayer(
   }, []);
 
   const stop = useCallback(() => {
+    const wasActive = activeKeyRef.current !== null || fallbackQueueRef.current.length > 0;
     activeKeyRef.current = null;
     fallbackQueueRef.current = [];
     cleanupAudio();
     setPlayingAyahKey(null);
     setLoadingAyahKey(null);
-  }, [cleanupAudio]);
+    if (wasActive) notifyPlaybackStopped('stopped');
+  }, [cleanupAudio, notifyPlaybackStopped]);
 
   const playUrlList = useCallback(
     (key: string, urls: string[]) => {
@@ -209,6 +229,7 @@ export function useAyahAudioPlayer(
           setPlayingAyahKey(null);
           setLoadingAyahKey(null);
           setAudioError(fallbackErrMsg);
+          notifyPlaybackStopped('error');
         }
       };
 
@@ -229,6 +250,7 @@ export function useAyahAudioPlayer(
         activeKeyRef.current = null;
         setPlayingAyahKey(null);
         setLoadingAyahKey(null);
+        notifyPlaybackStopped('ended');
       };
 
       el.onerror = () => {
@@ -245,12 +267,13 @@ export function useAyahAudioPlayer(
           setPlayingAyahKey(null);
           setLoadingAyahKey(null);
           setAudioError('يرجى الضغط مجدداً للسماح بتشغيل الصوت في المتصفح.');
+          notifyPlaybackStopped('error');
           return;
         }
         tryNextFallback('تعذر تشغيل تلاوة الآية الصوتية.');
       });
     },
-    [],
+    [notifyPlaybackStopped],
   );
 
   const playAyah = useCallback(
@@ -261,8 +284,19 @@ export function useAyahAudioPlayer(
       setLoadingAyahKey(key);
       setPlayingAyahKey(null);
 
-      const urls = getAyahAudioUrls(reciterId, surah, ayah, chapters);
-      playUrlList(key, urls);
+      const startPlayback = () => {
+        if (activeKeyRef.current !== key) return; // selection changed meanwhile
+        const urls = getAyahAudioUrls(reciterId, surah, ayah, chapters);
+        playUrlList(key, urls);
+      };
+
+      // Let the engine close any open microphone take before the clip starts.
+      const gate = hooksRef.current?.onBeforePlay?.();
+      if (gate && typeof (gate as Promise<void>).then === 'function') {
+        void (gate as Promise<void>).then(startPlayback, startPlayback);
+        return;
+      }
+      startPlayback();
     },
     [chapters, playUrlList, reciterId],
   );

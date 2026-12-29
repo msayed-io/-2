@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { defineConfig, type Plugin } from 'vite';
+import { buildContentSecurityPolicy, PERMISSIONS_POLICY } from './securityHeaders.ts';
 
 const OFFICIAL_QCF_ZIP_URL =
   'https://github.com/msayed-io/sakina/releases/download/v1.0.0-mushaf-fonts/qcf-fonts.zip';
@@ -286,13 +287,31 @@ function attachQcfFontsProxyMiddleware(middlewares: { use: (route: string, fn: (
   });
 }
 
+/**
+ * Same security headers as production (vercel.json): CSP with the QuranLab hosts and
+ * `'wasm-unsafe-eval'` for the engine's Wasm build, `Permissions-Policy: microphone=(self)`.
+ * The dev variant additionally allows `ws:` (HMR) and `'unsafe-eval'` (dev tooling).
+ */
+function securityHeadersMiddleware(middlewares: { use: (fn: (req: any, res: any, next: () => void) => void) => void }, dev: boolean): void {
+  middlewares.use((_req: any, res: any, next: () => void) => {
+    res.setHeader('Content-Security-Policy', buildContentSecurityPolicy({ dev }));
+    res.setHeader('Permissions-Policy', PERMISSIONS_POLICY);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+}
+
 function qcfFontsProxyPlugin(): Plugin {
   return {
     name: 'qcf-fonts-proxy',
     configureServer(server) {
+      securityHeadersMiddleware(server.middlewares, true);
       attachQcfFontsProxyMiddleware(server.middlewares);
     },
     configurePreviewServer(server) {
+      // `vite preview` serves the production build with the exact production CSP.
+      securityHeadersMiddleware(server.middlewares, false);
       attachQcfFontsProxyMiddleware(server.middlewares);
     },
   };

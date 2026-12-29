@@ -80,6 +80,39 @@ export function SourcesView() {
         </ul>
       </section>
 
+      <section className="space-y-2 rounded-2xl bg-[#161616] p-4" data-testid="engine-licenses-section">
+        <h2 className="text-sm font-bold text-white">محرك التلاوة — quran_tarteel (٢٫١٫٠) ونموذج QuranLab TajweedFormer</h2>
+        <p className="text-xs leading-relaxed text-[#BCBCBC]">
+          يُستخدم محرك <span dir="ltr">quran_tarteel</span> الأصلي كما هو (نسخة الويب WebAssembly) دون أي تعديل في نواته أو عتباته، مع نموذج
+          {' '}<span dir="ltr">quranlab_tajweedformer</span> الذي يعمل عبر QuranLab. المحرك وقف لله تعالى: التطبيق مجاني بالكامل لكل المستخدمين،
+          بلا إعلانات أو رسوم أو اشتراكات، والتزاماً بشرط الوقف لا يجوز تحويله إلى استخدام تجاري.
+        </p>
+        <ul className="space-y-1.5 text-xs leading-relaxed text-[#BCBCBC]">
+          <li>• <strong className="text-white">ترقيم الكلمات:</strong> يُطابق المحرك ({toArabicIndic(77433)} كلمة) ترقيم مصحف التطبيق ({toArabicIndic(77429)} رمزاً) في {toArabicIndic(6236)} آية عبر فهرس مطابقة لأربع آيات تُطبع فيها كلمتان كرمز واحد.</li>
+          <li>• <strong className="text-white">التحقق:</strong> تُقارن بصمة ملف أصوات الكلمات المضمَّن وتُعاد مقارنة نتائج المحرك مع مرجعه الأصلي (تطابق تام).</li>
+        </ul>
+        <div className="flex flex-wrap gap-3 pt-1">
+          <a
+            href="/licenses/quran-tarteel/quran_tarteel_LICENSE"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-white underline underline-offset-4 hover:opacity-80"
+          >
+            <span>رخصة quran_tarteel (وقف — مجاني بلا تجارة)</span>
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+          <a
+            href="/licenses/quran-tarteel/quranlab_tajweedformer_LICENSE"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#BCBCBC] underline underline-offset-4 hover:text-white"
+          >
+            <span>رخصة Quran-Lab No-Profit (NPL-1.3)</span>
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        </div>
+      </section>
+
 
     </div>
   );

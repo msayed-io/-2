@@ -2,6 +2,13 @@
 <html lang="ar" dir="rtl" class="dark">
   <head>
     <meta charset="UTF-8" />
+    <!--
+      The official quran_tarteel engine (Flutter Wasm build) resolves its runtime files
+      (main.dart.wasm, main.dart.mjs, assets/, canvaskit/) against the document base URL.
+      Its files live in /quran-tarteel/ exactly as shipped (INTEGRATION_WEB.md §2), so the
+      base points there; every URL of this application is root-relative and is unaffected.
+    -->
+    <base href="/quran-tarteel/" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>مُرتَّل — تلاوة القرآن الكريم بالرسم العثماني</title>
     <meta
@@ -20,6 +27,10 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
     <link rel="apple-touch-icon" sizes="512x512" href="/icon-512.png" />
     <link rel="preload" href="/fonts/UthmanicHafs1Ver18.woff2" as="font" type="font/woff2" crossorigin />
+    <!-- quran_tarteel engine (QuranLab hosted model iframe): open the connections early -->
+    <link rel="preconnect" href="https://web.quranlab.ai" />
+    <link rel="preconnect" href="https://web-b.tajweedformer.com" />
+    <link rel="preconnect" href="https://api.quranlab.ai" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

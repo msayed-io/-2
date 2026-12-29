@@ -2,6 +2,9 @@
 const CACHE_SHELL = 'murattal-shell-v2';
 const CACHE_FONTS = 'murattal-qpc-v2-fonts';
 const CACHE_MUSHAF_DATA = 'murattal-qpc-v2-data';
+// Official quran_tarteel Wasm runtime (public/quran-tarteel). Bump the version when the
+// engine bundle is updated so every client refetches the new build.
+const CACHE_QURAN_TARTEEL = 'murattal-quran-tarteel-2.1.0-v1';
 
 const SHELL_ASSETS = [
   '/',
@@ -25,7 +28,7 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  const validCaches = new Set([CACHE_SHELL, CACHE_FONTS, CACHE_MUSHAF_DATA]);
+  const validCaches = new Set([CACHE_SHELL, CACHE_FONTS, CACHE_MUSHAF_DATA, CACHE_QURAN_TARTEEL]);
   event.waitUntil(
     caches
       .keys()
@@ -79,6 +82,12 @@ self.addEventListener('fetch', (event) => {
 
   // Never intercept API proxy endpoints
   if (url.pathname.startsWith('/api/')) return;
+
+  // Official engine runtime (Wasm, loader, assets, words_phonemes.json): cache-first
+  if (url.pathname.startsWith('/quran-tarteel/')) {
+    event.respondWith(cacheFirst(request, CACHE_QURAN_TARTEEL));
+    return;
+  }
 
   // Cache-first immutable QPC V2 fonts
   if (url.pathname.startsWith('/fonts/qcf/') || url.pathname === '/fonts/UthmanicHafs1Ver18.woff2') {

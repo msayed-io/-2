@@ -84,6 +84,21 @@ interface MushafCapsuleStageProps {
 const BISMILLAH_QPC_HAFS = 'بِسۡمِ ٱللَّهِ ٱلرَّحۡمَٰنِ ٱلرَّحِيمِ';
 const REF_MEASURE_SIZE_PX = 100;
 
+/** Nearest ancestor that can actually scroll vertically, or `null` when the layout is fixed. */
+function findScrollableAncestor(el: HTMLElement): HTMLElement | null {
+  let node: HTMLElement | null = el.parentElement;
+  while (node) {
+    if (node.scrollHeight > node.clientHeight + 1) {
+      const { overflowY } = getComputedStyle(node);
+      if (overflowY === 'auto' || overflowY === 'scroll') return node;
+    }
+    node = node.parentElement;
+  }
+  return document.scrollingElement && document.scrollingElement.scrollHeight > window.innerHeight + 1
+    ? (document.scrollingElement as HTMLElement)
+    : null;
+}
+
 function measureLineWidths(
   layout: MushafPageLayout,
   fontFamily: string,
@@ -459,6 +474,27 @@ export function MushafCapsuleStage({
     updateCapsulePosition();
   }, [updateCapsulePosition, fit.fontSizePx, fit.lineHeightPx, qcfPageLayout, hifdhMode]);
 
+  // Keep the active ayah centred while reciting: the QPC page fits the screen without scrolling,
+  // so this only scrolls when the page block itself is inside a scrollable area (e.g. small
+  // screens or zoomed text) and the active word has left the central band of the viewport.
+  const activeAyahForScroll = listening ? tracking?.activeAyah ?? null : null;
+  useEffect(() => {
+    if (activeAyahForScroll === null || !activeWordKey) return;
+    const el = wordRefs.current.get(activeWordKey);
+    if (!el) return;
+    const scroller = findScrollableAncestor(el);
+    if (!scroller) return;
+    const rect = el.getBoundingClientRect();
+    const topBar = 68;
+    const bottomBar = 80;
+    const inBand = rect.top >= topBar && rect.bottom <= window.innerHeight - bottomBar;
+    if (inBand) return;
+    const targetTop = (window.innerHeight - topBar - bottomBar) / 2 + topBar - rect.height / 2;
+    const delta = rect.top - targetTop;
+    const nextTop = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, scroller.scrollTop + delta));
+    scroller.scrollTo({ top: nextTop, behavior: 'smooth' });
+  }, [activeAyahForScroll, activeWordKey]);
+
   // Copy handler: always copy independent QPC Hafs text, NEVER raw PUA display glyphs!
   const handleCopy = useCallback((e: React.ClipboardEvent<HTMLDivElement>) => {
     const sel = window.getSelection();
@@ -727,10 +763,14 @@ export function MushafCapsuleStage({
 
     const isFirstWordAnchor = wordIndex === 0;
     const isHinted = wKey ? hintedKeys.has(wKey) : false;
+    // Hifdh: a hidden word is revealed the moment the engine places the reciter on it or rules on it.
     const isRevealedByRecite = wKey
-      ? listening
-        ? revealedKeys.has(wKey) || liveStatus === 'matched'
-        : revealedKeys.has(wKey) || liveStatus === 'matched' || Boolean(fb)
+      ? revealedKeys.has(wKey) ||
+        liveStatus === 'matched' ||
+        liveStatus === 'warning' ||
+        liveStatus === 'missed' ||
+        Boolean(fb) ||
+        Boolean(tracking?.placedWords?.[wKey])
       : false;
     const isMasked =
       Boolean(wKey) &&

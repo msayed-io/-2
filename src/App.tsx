@@ -46,6 +46,7 @@ import {
   readStoredReciterId,
   saveStoredReciterId,
   useAyahAudioPlayer,
+  type AyahAudioHooks,
   type ReciterId,
 } from './services/quranAudioService';
 
@@ -86,7 +87,19 @@ export default function App() {
 
   const prevListeningRef = useRef<boolean>(false);
   const sdk = useRecitationShell();
-  const ayahAudio = useAyahAudioPlayer(chapters, reciterId);
+  const sdkRef = useRef(sdk);
+  sdkRef.current = sdk;
+  // Reciter audio ↔ engine: the take ends before a clip plays and resumes cleanly after it stops.
+  const audioHooks = useMemo<AyahAudioHooks>(
+    () => ({
+      onBeforePlay: () => sdkRef.current.pauseForAudio(),
+      onPlaybackStopped: () => {
+        void sdkRef.current.resumeAfterAudio();
+      },
+    }),
+    [],
+  );
+  const ayahAudio = useAyahAudioPlayer(chapters, reciterId, audioHooks);
   const qcfFont = useQcfFont(currentPage);
 
   // Enforce dark #000000 Mushaf appearance permanently on root
@@ -137,24 +150,26 @@ export default function App() {
   }, [selectedSurah]);
 
 
-  // Sync revealedKeys continuously from settled recitation events while listening
+  // Sync revealedKeys continuously from live engine events while listening:
+  // a hidden word is revealed as soon as the engine places the reciter on it or rules on it.
   useEffect(() => {
     const committed = sdk.tracking?.committedWords;
-    if (!committed) return;
-    const keys = Object.keys(committed);
-    if (keys.length === 0) return;
+    const placed = sdk.tracking?.placedWords;
+    if (!committed && !placed) return;
+    const keys = new Set<string>([...Object.keys(committed ?? {}), ...Object.keys(placed ?? {})]);
+    if (keys.size === 0) return;
     setRevealedKeys((prev) => {
       let changed = false;
       const next = new Set(prev);
       for (const k of keys) {
-        if (committed[k] === 'matched' && !next.has(k)) {
+        if (!next.has(k)) {
           next.add(k);
           changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [sdk.tracking?.committedWords]);
+  }, [sdk.tracking?.committedWords, sdk.tracking?.placedWords]);
 
   useEffect(() => {
     if (!hifdhMode || !sdk.listening) return;
@@ -180,6 +195,7 @@ export default function App() {
       revealedKeys,
       hintedKeys,
       wordFeedbackByKey: sdk.wordFeedbackState.byWordKey,
+      wordCountOfAyah: (ayah) => sdk.appWordCountOfAyah(selectedSurah, ayah),
     });
     if (summary.totalEvaluatedWords > 0) {
       setHifdhSummary(summary);
@@ -188,10 +204,12 @@ export default function App() {
     awaitingHifdhSummary,
     hintedKeys,
     revealedKeys,
+    sdk,
     sdk.evaluating,
     sdk.tracking?.visitedAyahs,
     sdk.wordFeedbackState.byWordKey,
     selectedAyah,
+    selectedSurah,
     verses,
   ]);
 
@@ -331,6 +349,7 @@ export default function App() {
       revealedKeys,
       hintedKeys,
       hiddenAnchorAyahs,
+      wordCountOfAyah: (ayah) => sdk.appWordCountOfAyah(selectedSurah, ayah),
     });
   }, [
     hiddenAnchorAyahs,
@@ -338,11 +357,13 @@ export default function App() {
     hintedKeys,
     nowMs,
     revealedKeys,
+    sdk.appWordCountOfAyah,
     sdk.listening,
     sdk.tracking?.activeAyah,
     sdk.tracking?.activeWordIndex,
     sdk.tracking?.lastActivityAtMs,
     selectedAyah,
+    selectedSurah,
     verses,
   ]);
 
@@ -404,9 +425,16 @@ export default function App() {
   }, []);
 
   const handleOrbClick = () => {
-    // The official quran_tarteel package will be connected in the next phase.
-    // Keep the visual control and this event boundary stable without starting audio now.
-    setActiveSheet('settings');
+    // Official quran_tarteel engine: one take at a time; any other state opens the status sheet.
+    if (sdk.readinessPhase !== 'ready') {
+      setActiveSheet('settings');
+      return;
+    }
+    if (sdk.listening || sdk.evaluating) {
+      void sdk.stop();
+      return;
+    }
+    void sdk.start();
   };
 
   const handleRetryHifdh = () => {
@@ -487,11 +515,10 @@ export default function App() {
           playingAyahKey={ayahAudio.playingAyahKey}
           loadingAyahKey={ayahAudio.loadingAyahKey}
           onToggleAyahAudio={(surah, ayah) => {
-            if (sdk.listening) void sdk.stop();
-            ayahAudio.toggleAyah(surah, ayah);
+            if (ayahAudio.playingAyahKey === `${surah}:${ayah}`) ayahAudio.stop();
+            else ayahAudio.playAyah(surah, ayah);
           }}
           onPlayAyahAudio={(surah, ayah) => {
-            if (sdk.listening) void sdk.stop();
             ayahAudio.playAyah(surah, ayah);
           }}
           onDismissWordFeedback={sdk.dismissWordFeedback}
@@ -548,6 +575,9 @@ export default function App() {
         activeSource={sdk.activeSource}
         audioEnergyRef={sdk.audioEnergyRef}
         disabled={sdk.evaluating}
+        modelDownload={sdk.modelDownload}
+        hifdhMode={hifdhMode}
+        onToggleHifdh={handleToggleHifdh}
         onOrbClick={handleOrbClick}
         onOpenSurahs={() => setActiveSheet('surahs')}
         onOpenSettings={() => setActiveSheet('settings')}
@@ -713,10 +743,31 @@ export default function App() {
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
                 <div>
-                  <span className="font-semibold text-white">حزمة التلاوة الرسمية</span>
-                  <p className="text-[11px] text-[#BCBCBC]">واجهة التلاوة جاهزة للربط بالحزمة الرسمية في المرحلة التالية.</p>
+                  <span className="font-semibold text-white">محرك التلاوة الرسمي (quran_tarteel)</span>
+                  <p className="text-[11px] text-[#BCBCBC]" data-testid="engine-status-detail">
+                    {sdk.engineVersion
+                      ? `${sdk.engineVersion} — ${sdk.readinessLabelAr}`
+                      : sdk.readinessLabelAr}
+                    {sdk.error ? ` · ${sdk.error}` : ''}
+                  </p>
                 </div>
-                <span className="rounded-full bg-white/10 px-3 py-1.5 text-[11px] font-medium text-[#BCBCBC]">غير موصولة بعد</span>
+                <button
+                  type="button"
+                  data-testid="engine-status-badge"
+                  data-engine-state={sdk.readinessPhase}
+                  onClick={() => {
+                    if (sdk.readinessPhase !== 'ready') void sdk.retryInit();
+                  }}
+                  className="rounded-full bg-white/10 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-white/15"
+                >
+                  {sdk.readinessPhase === 'ready'
+                    ? 'موصولة — جاهزة'
+                    : sdk.readinessPhase === 'error' || sdk.readinessPhase === 'unsupported'
+                      ? 'إعادة المحاولة'
+                      : sdk.readinessPhase === 'needs_key'
+                        ? 'يحتاج مفتاح QuranLab'
+                        : 'جارٍ التجهيز'}
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">
