@@ -31,6 +31,17 @@
     <link rel="preconnect" href="https://web.quranlab.ai" />
     <link rel="preconnect" href="https://web-b.tajweedformer.com" />
     <link rel="preconnect" href="https://api.quranlab.ai" />
+    <!-- The engine warms up silently from the first moment: fetch its runtime files as soon as the
+         page is parsed (the Flutter loader requests them with plain fetch / dynamic import, which is
+         what these hints match) instead of waiting for the application script to execute. -->
+    <link rel="modulepreload" href="/quran-tarteel/main.dart.mjs" />
+    <link rel="preload" href="/quran-tarteel/main.dart.wasm" as="fetch" type="application/wasm" crossorigin />
+    <link
+      rel="preload"
+      href="/quran-tarteel/assets/packages/quran_tarteel/assets/words_phonemes.json"
+      as="fetch"
+      crossorigin
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

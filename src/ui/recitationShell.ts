@@ -104,29 +104,34 @@ export const PRESET_LABELS_AR: Record<SitePreset, { title: string }> = {
 export const PAUSE_PROMPT_MS = 1800;
 export const MADD_CLASS_LABELS_AR: Record<string, string> = { natural: 'مد طبيعي', wajib: 'مد واجب', jaiz: 'مد جائز', lazim: 'مد لازم' };
 
+/**
+ * Plain Arabic only: the interface never names engines, models or SDKs to the user. These labels
+ * appear in the settings status row and as the button's accessible name — never as a visible
+ * "preparing" message on the main screen, which warms up silently.
+ */
 export const READINESS_LABELS_AR: Record<EngineReadinessPhase, string> = {
-  booting: 'جارٍ تحميل محرك التلاوة',
-  needs_key: 'لم يُضبط مفتاح QuranLab بعد',
-  loading_model: 'جارٍ تجهيز نموذج التقييم',
-  ready: 'جاهز — اضغط لبدء التلاوة',
-  unsupported: 'هذا المتصفح لا يدعم تشغيل محرك التلاوة',
-  error: 'تعذّر تشغيل محرك التلاوة',
-  waiting_for_package: 'في انتظار الحزمة الرسمية',
+  booting: 'يبدأ التشغيل…',
+  needs_key: 'يلزم مفتاح تشغيل التلاوة (يُضاف من الإعدادات)',
+  loading_model: 'تجهيز أولي — يتم مرة واحدة فقط',
+  ready: 'جاهز',
+  unsupported: 'هذا المتصفح لا يدعم التلاوة الصوتية',
+  error: 'تعذّر تشغيل التلاوة',
+  waiting_for_package: 'في انتظار مكونات التلاوة',
 };
 
 /** The Wasm build uses Flutter's skwasm renderer, which needs a WebGL context. */
-export const UNSUPPORTED_WEBGL_LABEL_AR = 'هذا الجهاز أو المتصفح لا يوفّر WebGL اللازم لتشغيل محرك التلاوة';
+export const UNSUPPORTED_WEBGL_LABEL_AR = 'هذا الجهاز أو المتصفح لا يدعم التلاوة الصوتية';
 
 const ENGINE_ERROR_LABELS_AR: Record<string, string> = {
   microphoneDenied: 'تم رفض إذن الميكروفون. اسمح بالوصول للميكروفون في المتصفح ثم أعد المحاولة.',
   microphoneUnavailable: 'تعذر الوصول إلى الميكروفون. تأكد من وجوده وعدم استخدامه من تطبيق آخر.',
-  needs_connection: 'تعذر الاتصال بخدمة QuranLab. تحقق من اتصال الإنترنت ثم أعد المحاولة.',
-  invalid_key: 'مفتاح QuranLab غير صالح لهذا الموقع. يجب أن يكون مفتاحاً من نوع Web مسجلاً على نطاق الموقع.',
-  client_exists: 'تم إنشاء اتصال QuranLab مسبقاً؛ أعد تحميل الصفحة إن تكرر الخطأ.',
+  needs_connection: 'تعذّر الاتصال بخدمة التلاوة. تحقق من اتصال الإنترنت ثم أعد المحاولة.',
+  invalid_key: 'مفتاح تشغيل التلاوة غير صالح لهذا الموقع.',
+  client_exists: 'تعذّر بدء التلاوة؛ أعد تحميل الصفحة إن تكرر الخطأ.',
   session_closed: 'انتهت مقطوعة التلاوة. اضغط «تلاوة» لبدء مقطوعة جديدة.',
-  runtime_unsupported: 'هذه البيئة لا تدعم تشغيل نموذج QuranLab.',
+  runtime_unsupported: 'هذه البيئة لا تدعم تشغيل التلاوة.',
   alreadyListening: 'هناك مقطوعة مفتوحة بالفعل.',
-  modelNotLoaded: 'لم يكتمل تجهيز النموذج بعد.',
+  modelNotLoaded: 'لم يكتمل تجهيز التلاوة بعد. أعد المحاولة بعد لحظات.',
 };
 
 /** Engine errors that only describe a normal end of a take and must not alarm the user. */
@@ -291,20 +296,28 @@ export function buildHifdhSummary(params: {
   };
 }
 
-/** Engine error → Arabic message for the UI (the engine's own text is kept as fallback). */
+/** SDK failures that arrive under varying codes but with a recognisable message. */
+const ENGINE_ERROR_LABELS_BY_MESSAGE_AR: Array<[RegExp, string]> = [
+  [/web key .*is needed|invalid (api )?key|api key/i, ENGINE_ERROR_LABELS_AR.invalid_key],
+  [/needs? connection|network|fetch failed|offline|ECONN|timed? ?out/i, ENGINE_ERROR_LABELS_AR.needs_connection],
+];
+
+/**
+ * Engine error → short Arabic message for the user. The user is never shown the engine's own
+ * technical text (English SDK messages, internal codes): unknown failures get the general
+ * message; the raw code and message are written to the console by the message handler.
+ */
 export function describeEngineError(err: unknown): string {
   if (err instanceof MissingQuranLabKeyError) return READINESS_LABELS_AR.needs_key;
   if (isQuranTarteelError(err)) {
-    const { code, message, fix } = err.detail;
-    const label = ENGINE_ERROR_LABELS_AR[code];
-    if (label) return label;
-    if (message) return fix ? `${message} — ${fix}` : message;
-    return code;
+    const { code, message } = err.detail;
+    const byCode = ENGINE_ERROR_LABELS_AR[code];
+    if (byCode) return byCode;
+    const text = typeof message === 'string' ? message : '';
+    const byMessage = ENGINE_ERROR_LABELS_BY_MESSAGE_AR.find(([pattern]) => pattern.test(text));
+    return byMessage ? byMessage[1] : READINESS_LABELS_AR.error;
   }
-  if (err instanceof Error) {
-    if (isWasmGcUnsupported(err)) return READINESS_LABELS_AR.unsupported;
-    return err.message;
-  }
+  if (err instanceof Error && isWasmGcUnsupported(err)) return READINESS_LABELS_AR.unsupported;
   return READINESS_LABELS_AR.error;
 }
 
@@ -343,6 +356,8 @@ export interface RecitationShellApi {
   setIncludeExperimentalTajweed: (v: boolean) => void;
   /** Opens a take from the manual cursor (or from where the previous take ended). */
   start: () => Promise<void>;
+  /** Closes the failure message shown to the user (the next failure shows it again). */
+  dismissError: () => void;
   /** Ends the open take (final flush to the scorer). Never resets the engine's buffer. */
   stop: () => Promise<void>;
   retryInit: () => Promise<void>;
@@ -627,8 +642,17 @@ export function useRecitationShell(): RecitationShellApi {
       if ((await engineStatus()).listening) await stopListening();
       await setTargetRange(startKey, endKey);
       rangeStartRef.current = startKey;
-      listeningRef.current = true;
-      setListening(true);
+      // The target range was just set, so the take opens on its first word (no `from`: it would
+      // replace the range by a single-word target). The microphone take is opened first; the
+      // interface shows «listening» only once the engine itself reports it (one source of truth).
+      const status = await startListening({});
+      if (seq !== takeSeqRef.current) {
+        await stopListening().catch(() => undefined);
+        return;
+      }
+      listeningRef.current = status.listening;
+      setListening(status.listening);
+      if (!status.listening) return;
       setTracking({
         activeAyah: cursor.ayah,
         activeWordIndex: cursor.wordIndex,
@@ -640,13 +664,6 @@ export function useRecitationShell(): RecitationShellApi {
         lastActivityAtMs: Date.now(),
         subwordProgress: 0,
       });
-      // The target range was just set, so the take opens on its first word (no `from`: it would
-      // replace the range by a single-word target).
-      await startListening({});
-      if (seq !== takeSeqRef.current) {
-        await stopListening().catch(() => undefined);
-        return;
-      }
     } catch (err) {
       if (seq === takeSeqRef.current) {
         listeningRef.current = false;
@@ -803,6 +820,7 @@ export function useRecitationShell(): RecitationShellApi {
     start,
     stop,
     retryInit: warmStart,
+    dismissError: () => setError(null),
     clearFeedback,
     dismissWordFeedback,
     setManualCursor,

@@ -6,6 +6,20 @@ const CACHE_MUSHAF_DATA = 'murattal-qpc-v2-data';
 // engine bundle is updated so every client refetches the new build.
 const CACHE_QURAN_TARTEEL = 'murattal-quran-tarteel-2.1.0-v1';
 
+// QuranLab's hosted web SDK loader. The engine loads it as a cross-origin script on every start,
+// even when the model is already stored, and the SDK's offline contract requires the page's own
+// service worker to keep it: "Offline, after one online start, works when your page itself loads
+// offline (its own service worker keeps the page and the script)". Every host answers a CORS
+// fetch with `Access-Control-Allow-Origin: *`. A dead host must never hold activation open.
+const QURANLAB_LOADER_URLS = [
+  'https://web.quranlab.ai/4/loader.js',
+  'https://web2.quranlab.ai/4/loader.js',
+  'https://web-b.tajweedformer.com/4/loader.js',
+  'https://web-g.tajweedformer.com/4/loader.js',
+  'https://web-a.tajweedformer.com/4/loader.js',
+];
+const QURANLAB_LOADER_TIMEOUT_MS = 8000;
+
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -37,9 +51,27 @@ self.addEventListener('activate', (event) => {
           keys.filter((k) => !validCaches.has(k)).map((k) => caches.delete(k)),
         ),
       )
-      .then(() => self.clients.claim()),
+      .then(() => self.clients.claim())
+      // Warm the QuranLab loader after claiming clients, so a slow or dead host never delays a new release.
+      .then(() =>
+        caches.open(CACHE_QURAN_TARTEEL).then((cache) =>
+          Promise.allSettled(QURANLAB_LOADER_URLS.map((url) => keepQuranLabLoader(cache, url))),
+        ),
+      ),
   );
 });
+
+async function keepQuranLabLoader(cache, url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), QURANLAB_LOADER_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { mode: 'cors', signal: controller.signal });
+    if (response && response.ok) await cache.put(url, response.clone()).catch(() => {});
+    return response;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function cacheFirst(request, cacheName) {
   const cache = await caches.open(cacheName);
@@ -78,6 +110,21 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
+
+  // QuranLab's loader: the kept copy at once, renewed behind it, so recitation neither waits for
+  // the network nor needs it once the engine has run online.
+  if (QURANLAB_LOADER_URLS.includes(url.origin + url.pathname)) {
+    event.respondWith(
+      caches.open(CACHE_QURAN_TARTEEL).then(async (cache) => {
+        const kept = await cache.match(url.href, { ignoreVary: true });
+        const fresh = keepQuranLabLoader(cache, url.href).catch(() => Response.error());
+        event.waitUntil(fresh);
+        return kept || fresh;
+      }),
+    );
+    return;
+  }
+
   if (url.origin !== self.location.origin) return;
 
   // Never intercept API proxy endpoints

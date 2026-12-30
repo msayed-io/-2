@@ -11,10 +11,12 @@ import {
   shouldShowPausePrompt,
   toArabicIndic,
   trackIndexOfWord,
+  UNSUPPORTED_WEBGL_LABEL_AR,
   wordKeySortValue,
   type WordFeedbackItem,
 } from './recitationShell';
 import { PRODUCTION_CONTENT_SECURITY_POLICY, buildContentSecurityPolicy, QURANLAB_SCRIPT_SRC, QURANLAB_CONNECT_SRC } from '../../securityHeaders';
+import { QuranTarteelError } from '../quran-tarteel/quranTarteelBridge';
 
 const verses = [{ ayah: 1 }, { ayah: 2 }, { ayah: 3 }];
 
@@ -117,11 +119,20 @@ test('shell helpers: engine keys are placed on the track by counting engine word
   assert.equal(trackIndexOfWord(2, 1, 0, start, counts), null, 'another surah');
 });
 
-test('shell helpers: engine errors become readable Arabic messages', () => {
+test('shell helpers: engine errors become short Arabic messages without technical text', () => {
   assert.match(describeEngineError(new Error('WebAssembly GC is not supported')), /لا يدعم/);
-  assert.equal(describeEngineError(new Error('boom')), 'boom');
+  assert.equal(describeEngineError(new Error('boom')), READINESS_LABELS_AR.error, 'unknown errors get the general message');
   assert.equal(describeEngineError('x'), READINESS_LABELS_AR.error);
-  assert.match(describeEngineError({ detail: { code: 'unknown', message: null, fix: 'retry' } }), /unknown|تعذّر/);
+  const engine = (code: string, message: string | null, fix?: string) =>
+    new QuranTarteelError({ source: 'sdk', code, message, fix });
+  assert.equal(describeEngineError(engine('unknown', null, 'retry')), READINESS_LABELS_AR.error);
+  const refusedKey = describeEngineError(
+    engine('sdkRefused', 'Invalid argument: a web key qlk_v1_... is needed (from sdk.quranlab.ai).', 'Pass a value the API accepts.'),
+  );
+  assert.match(refusedKey, /مفتاح/);
+  assert.doesNotMatch(refusedKey, /sdk\.quranlab|Invalid argument/);
+  assert.match(describeEngineError(engine('transport', 'Network request failed')), /الاتصال/);
+  assert.match(describeEngineError(engine('microphoneDenied', 'NotAllowedError')), /الميكروفون/);
 });
 
 test('security headers: production CSP is the one in vercel.json and carries the QuranLab hosts', () => {
@@ -154,4 +165,10 @@ test('security headers: dev CSP adds only what the dev server needs', () => {
   assert.match(dev, /ws: wss:/);
   assert.match(dev, /'unsafe-eval'/);
   assert.ok(dev.includes(QURANLAB_SCRIPT_SRC));
+});
+
+test('user-facing engine text never names engines, models or SDKs', () => {
+  const technical = /نموذج|QuranLab|SDK|WASM|Wasm|WebGL|محرك/i;
+  for (const label of Object.values(READINESS_LABELS_AR)) assert.doesNotMatch(label, technical, label);
+  assert.doesNotMatch(UNSUPPORTED_WEBGL_LABEL_AR, technical);
 });

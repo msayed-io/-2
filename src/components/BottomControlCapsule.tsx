@@ -1,7 +1,6 @@
 import type { MutableRefObject } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
-import type { EngineReadinessPhase, ModelDownloadInfo } from '../ui/recitationShell';
-import { toArabicIndic } from '../ui/recitationShell';
+import type { EngineReadinessPhase } from '../ui/recitationShell';
 import { VoiceOrb, type VoiceOrbState } from './VoiceOrb';
 import {
   MaterialMenuBookIcon,
@@ -16,8 +15,10 @@ interface BottomControlCapsuleProps {
   activeSource?: 'mic' | 'clip' | null;
   audioEnergyRef?: MutableRefObject<number>;
   disabled?: boolean;
-  /** Model download state of the official engine (progress bar shown while downloading). */
-  modelDownload?: ModelDownloadInfo;
+  /** A recitation press is queued until the engine is ready: the button waits quietly, no text. */
+  startPending?: boolean;
+  /** First-ever download only: a quiet ring around the microphone icon (0–100), no text. */
+  downloadPercent?: number | null;
   hifdhMode?: boolean;
   onToggleHifdh?: () => void;
   onOrbClick: () => void;
@@ -25,13 +26,43 @@ interface BottomControlCapsuleProps {
   onOpenSettings: () => void;
 }
 
+const RING_CIRCUMFERENCE = 2 * Math.PI * 14.5;
+
+/** Quiet one-time download indicator: a thin ring around the microphone icon, no words. */
+function DownloadRing({ percent }: { percent: number }) {
+  return (
+    <svg
+      aria-hidden="true"
+      data-testid="engine-download-ring"
+      data-percent={Math.round(percent)}
+      className="pointer-events-none absolute -inset-[5px] -rotate-90"
+      viewBox="0 0 32 32"
+    >
+      <circle cx="16" cy="16" r="14.5" fill="none" stroke="rgba(255, 255, 255, 0.18)" strokeWidth="1.5" />
+      <circle
+        cx="16"
+        cy="16"
+        r="14.5"
+        fill="none"
+        stroke="rgba(255, 255, 255, 0.9)"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeDasharray={`${(percent / 100) * RING_CIRCUMFERENCE} ${RING_CIRCUMFERENCE}`}
+        style={{ transition: 'stroke-dasharray 300ms linear' }}
+      />
+    </svg>
+  );
+}
+
 /**
  * Bottom control bar matching the Madinah Mushaf OLED identity:
  * - Idle state: exact reference geometry (45x45 circle + 8px gap + 193x45 action capsule)
  * - Active state (listen / think): smoothly transitions to the signature solo liquid-silver
  *   <VoiceOrb /> capsule of the official quran_tarteel engine.
- * - The 45x45 circle is the Hifdh «hide words» switch; the first-time model download of the
- *   engine shows as a thin progress bar under the capsule.
+ * - The 45x45 circle is the Hifdh «hide words» switch.
+ * - The engine warms up silently: the bar never shows a «preparing» message. A press made before
+ *   the engine is ready is kept and the button waits quietly; the one-time first download shows as
+ *   a thin ring around the microphone icon, without words.
  */
 export function BottomControlCapsule({
   orbState,
@@ -40,7 +71,8 @@ export function BottomControlCapsule({
   activeSource,
   audioEnergyRef,
   disabled,
-  modelDownload,
+  startPending = false,
+  downloadPercent = null,
   hifdhMode = false,
   onToggleHifdh,
   onOrbClick,
@@ -48,11 +80,8 @@ export function BottomControlCapsule({
   onOpenSettings,
 }: BottomControlCapsuleProps) {
   const isActive = orbState === 'listen' || orbState === 'think';
-  const showProgress =
-    modelDownload !== undefined &&
-    (modelDownload.state === 'downloading' || modelDownload.state === 'needs_download') &&
-    readinessPhase === 'loading_model';
-  const percent = Math.max(0, Math.min(100, modelDownload?.percent ?? 0));
+  const percent = downloadPercent === null ? null : Math.max(0, Math.min(100, downloadPercent));
+  const waiting = startPending || percent !== null;
 
   return (
     <div
@@ -60,27 +89,6 @@ export function BottomControlCapsule({
       className="pointer-events-none fixed inset-x-0 z-40 flex flex-col items-center justify-end"
       style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 22px)' }}
     >
-      {showProgress && (
-        <div
-          role="status"
-          aria-live="polite"
-          data-testid="engine-model-progress"
-          className="pointer-events-auto mb-2 flex w-[246px] max-w-[calc(100vw-30px)] flex-col items-center gap-1"
-        >
-          <div className="h-[3px] w-full overflow-hidden rounded-full bg-[#161616]">
-            <div
-              className="h-full rounded-full bg-white/80 transition-[width] duration-300"
-              style={{ width: `${percent}%` }}
-            />
-          </div>
-          <span dir="rtl" className="text-[10px] leading-none text-[#BCBCBC]">
-            {modelDownload?.state === 'downloading'
-              ? `تنزيل نموذج التقييم ${toArabicIndic(percent)}٪`
-              : 'تجهيز نموذج التقييم…'}
-          </span>
-        </div>
-      )}
-
       {isActive ? (
         <div
           data-testid="bottom-control-capsule"
@@ -152,20 +160,28 @@ export function BottomControlCapsule({
               data-testid="voice-orb"
               data-state="idle"
               data-engine-ready={readinessPhase === 'ready' ? 'true' : 'false'}
+              data-pending={startPending ? 'true' : 'false'}
+              data-downloading={percent === null ? 'false' : 'true'}
+              aria-busy={waiting || undefined}
               aria-label={
                 readinessPhase === 'ready'
-                  ? 'تلاوة — اضغط لبدء التلاوة'
-                  : `تلاوة — ${readinessLabelAr} (اضغط للتفاصيل)`
+                  ? startPending
+                    ? 'تلاوة — اضغط لإلغاء البدء'
+                    : 'تلاوة — اضغط لبدء التلاوة'
+                  : waiting
+                    ? 'تلاوة — سيبدأ تلقائياً، اضغط للإلغاء'
+                    : `تلاوة — ${readinessLabelAr} (اضغط للتفاصيل)`
               }
               className="inline-flex h-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full px-2 text-white transition-opacity hover:opacity-80 focus-visible:outline-1 focus-visible:outline-white/70 disabled:cursor-wait disabled:opacity-60"
             >
-              <MaterialMicIcon size={21} />
+              <span className={`relative inline-flex h-[21px] w-[21px] items-center justify-center ${startPending ? 'animate-pulse' : ''}`}>
+                <MaterialMicIcon size={21} />
+                {percent !== null && (
+                  <DownloadRing percent={percent} />
+                )}
+              </span>
               <span dir="rtl" className="whitespace-nowrap text-[14px] font-semibold leading-none">
-                {readinessPhase === 'ready' || readinessPhase === 'error' || readinessPhase === 'unsupported'
-                  ? 'تلاوة'
-                  : readinessPhase === 'loading_model' || readinessPhase === 'booting'
-                    ? 'جارٍ التجهيز'
-                    : 'تلاوة'}
+                تلاوة
               </span>
             </button>
           </nav>

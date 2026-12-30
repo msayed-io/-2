@@ -328,11 +328,9 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeSheet, currentPage, handleSelectPage, sdk.listening]);
 
-  const orbState: VoiceOrbState = sdk.listening
-    ? 'listen'
-    : sdk.evaluating || startPending
-      ? 'think'
-      : 'idle';
+  // Derived from the engine only: the listening capsule appears exactly when the engine listens.
+  // A queued press never shows it — the button itself waits quietly instead.
+  const orbState: VoiceOrbState = sdk.listening ? 'listen' : sdk.evaluating ? 'think' : 'idle';
 
   const pausePromptWordKey = useMemo(() => {
     const show = shouldShowPausePrompt({
@@ -441,8 +439,8 @@ export default function App() {
       return;
     }
     if (sdk.readinessPhase === 'booting' || sdk.readinessPhase === 'loading_model') {
-      // First visit only: the model is still downloading (~56MB, once). Show the capsule now
-      // and open the take automatically the moment the engine becomes ready.
+      // Engine still warming up (first visit: one-time download). The press is kept; the button
+      // shows a quiet wait state with no text and the take opens by itself once the engine is ready.
       setStartPending(true);
       return;
     }
@@ -565,6 +563,44 @@ export default function App() {
         />
       </main>
 
+      {/* Engine failure: a short Arabic message with a retry — never a silent hang */}
+      {sdk.error && activeSheet !== 'settings' && (
+        <div
+          role="alert"
+          data-testid="engine-error-toast"
+          dir="rtl"
+          className="pointer-events-auto fixed inset-x-4 z-30 mx-auto flex w-fit max-w-[calc(100vw-32px)] items-center gap-2 rounded-full bg-[#161616] py-2 pe-2 ps-3.5 text-[12px] text-[#FCA5A5]"
+          style={{ top: 'calc(env(safe-area-inset-top, 0px) + 64px)' }}
+        >
+          <span className="leading-snug">{sdk.error}</span>
+          {sdk.readinessPhase === 'ready' ? (
+            <button
+              type="button"
+              onClick={() => void sdk.start()}
+              className="shrink-0 rounded-full bg-white/10 px-2.5 py-1 font-semibold text-white hover:bg-white/20"
+            >
+              إعادة المحاولة
+            </button>
+          ) : sdk.readinessPhase === 'error' ? (
+            <button
+              type="button"
+              onClick={() => void sdk.retryInit()}
+              className="shrink-0 rounded-full bg-white/10 px-2.5 py-1 font-semibold text-white hover:bg-white/20"
+            >
+              إعادة المحاولة
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={sdk.dismissError}
+            aria-label="إغلاق التنبيه"
+            className="shrink-0 rounded-full p-0.5 hover:bg-white/10"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
       {/* Transient non-idle alerts only */}
       {ayahAudio.audioError && (
         <div
@@ -594,13 +630,16 @@ export default function App() {
       <BottomControlCapsule
         orbState={orbState}
         readinessPhase={sdk.readinessPhase}
-        readinessLabelAr={startPending && !sdk.listening
-          ? 'سيبدأ التلاوة تلقائياً بعد اكتمال التجهيز — اضغط للإلغاء'
-          : sdk.readinessLabelAr}
+        readinessLabelAr={sdk.readinessLabelAr}
+        startPending={startPending && !sdk.listening}
+        downloadPercent={
+          sdk.modelDownload?.state === 'downloading' && sdk.readinessPhase === 'loading_model'
+            ? sdk.modelDownload.percent
+            : null
+        }
         activeSource={sdk.activeSource}
         audioEnergyRef={sdk.audioEnergyRef}
         disabled={sdk.evaluating}
-        modelDownload={sdk.modelDownload}
         hifdhMode={hifdhMode}
         onToggleHifdh={handleToggleHifdh}
         onOrbClick={handleOrbClick}
