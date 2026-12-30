@@ -11,7 +11,7 @@
     "build": "node scripts/verify-qpc-v2.mjs && vite build",
     "verify:mushaf": "node scripts/verify-qpc-v2.mjs",
     "preview": "vite preview --port=4173 --host=0.0.0.0",
-    "test": "tsx --test src/services/qcfFonts.test.ts src/services/mushafFit.test.ts src/services/quranAudioService.test.ts src/services/mushafPager.test.ts src/services/surahIndexUtils.test.ts src/quran-tarteel/wordIndex.test.ts src/quran-tarteel/engineRules.test.ts src/ui/recitationShell.test.ts",
+    "test": "tsx --test src/services/qcfFonts.test.ts src/services/mushafFit.test.ts src/services/quranAudioService.test.ts src/services/mushafPager.test.ts src/services/surahIndexUtils.test.ts src/quran-tarteel/wordIndex.test.ts src/quran-tarteel/engineRules.test.ts src/quran-tarteel/takeGuard.test.ts src/ui/recitationShell.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "verify:word-index": "node scripts/quran-tarteel/verify-word-index.mjs"
@@ -32,7 +32,7 @@
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "autoprefixer": "^10.4.21",
+    "autoprefixer": "^10.21.4",
     "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

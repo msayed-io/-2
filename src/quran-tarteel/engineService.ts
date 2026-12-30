@@ -24,6 +24,7 @@ import {
   type VoiceSearchResult,
 } from './quranTarteelBridge';
 import { clipVoiceSearchText, type VoiceSearchRequest } from './voiceSearch';
+import { resolveTakeAfterStartFailure } from './takeGuard';
 
 /** Folder that holds the Wasm build (flutter_bootstrap.js, main.dart.mjs, main.dart.wasm, assets/, canvaskit/). */
 export const ENGINE_BASE_PATH = '/quran-tarteel/';
@@ -174,7 +175,16 @@ export async function startListening(args: ListenStartArgs = {}): Promise<Engine
   if (status.listening) {
     throw new QuranTarteelError({ source: 'bridge', code: 'alreadyListening', message: 'Stop the open take first' });
   }
-  return e.startListen({ from: args.from, endOnSilenceMs: args.endOnSilenceMs });
+  try {
+    return await e.startListen({ from: args.from, endOnSilenceMs: args.endOnSilenceMs });
+  } catch (err) {
+    // Known defect of the shipped bridge core (takeGuard.ts): `startListen` rejects after the
+    // microphone session opened. The engine's own status — not the rejected promise — decides
+    // whether the take is live; any other failure is rethrown unchanged.
+    const after = await e.status().catch(() => null);
+    if (!resolveTakeAfterStartFailure(err, after).open) throw err;
+    return after as EngineStatus;
+  }
 }
 
 /** Ends the open take and feeds its final result to the scorer. Never calls `resetBuffer`. */
