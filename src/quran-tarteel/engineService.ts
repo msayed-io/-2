@@ -204,6 +204,24 @@ export async function updateEngineConfig(config: TrackerConfigJson): Promise<voi
   await e.updateConfig(config);
 }
 
+/** `scorer.setTajweedMode(on)`: tajweed rules on or off for the running scorer. */
+export async function setEngineTajweedMode(on: boolean): Promise<void> {
+  const e = await getEngine();
+  await e.setTajweedMode(on);
+}
+
+/** `scorer.setTargetWord(key)` with engine numbers starting at 1 (key `word`), as Natlu's `setTarget`. */
+export async function setTargetWord(key: QuranWordKey): Promise<void> {
+  const e = await getEngine();
+  await e.setTargetWord(key);
+}
+
+/** `scorer.resetBuffer()`: only when the reciter chooses another place mid-take (never on stop). */
+export async function resetScorerBuffer(): Promise<void> {
+  const e = await getEngine();
+  await e.resetBuffer();
+}
+
 /**
  * Application-driven voice search with a clipped query. `final` selects the engine's
  * `searchStop` (last search of a take, may require a unique match) or `searchProcess`.

@@ -85,6 +85,23 @@
   display: none;
 }
 
+/* The mistakes list keeps a thin thumb while it is longer than the screen (Natlu `RawScrollbar`:
+   4 px wide, 30 % white, as round as a pill). */
+.correction-list {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+}
+.correction-list::-webkit-scrollbar {
+  width: 4px;
+}
+.correction-list::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.3);
+  border-radius: 999px;
+}
+.correction-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
 /* Floating Word-Tracking Capsule — Clear Frosted-Glass Lens with Zero Interior Glow */
 .ayah-capsule-glass {
   position: absolute;

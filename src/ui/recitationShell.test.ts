@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  buildHifdhSummary,
   describeEngineError,
   findNextHiddenWordKey,
   lastAyahOfSurah,
@@ -13,7 +12,6 @@ import {
   trackIndexOfWord,
   UNSUPPORTED_WEBGL_LABEL_AR,
   wordKeySortValue,
-  type WordFeedbackItem,
 } from './recitationShell';
 import { PRODUCTION_CONTENT_SECURITY_POLICY, buildContentSecurityPolicy, QURANLAB_SCRIPT_SRC, QURANLAB_CONNECT_SRC } from '../../securityHeaders';
 import { QuranTarteelError } from '../quran-tarteel/quranTarteelBridge';
@@ -65,46 +63,6 @@ test('shell helpers: next hidden word skips revealed, hinted and anchor words us
   assert.equal(findNextHiddenWordKey({ ...params, activeAyah: 2, activeWordIndex: 0 }), '2:1', 'anchor of the cursor ayah is visible');
   assert.equal(findNextHiddenWordKey({ ...params, activeAyah: 3, activeWordIndex: 1, revealedKeys: new Set(['3:1']) }), null, 'end of the page');
   assert.equal(findNextHiddenWordKey({ ...params, wordCountOfAyah: undefined }), null, 'no counts → no guess');
-});
-
-test('shell helpers: Hifdh summary counts matched / warnings / missed / hints per Mushaf word', () => {
-  const wordFeedbackByKey: Record<string, WordFeedbackItem> = {
-    '1:1': { status: 'matched', notes: [] },
-    '1:2': { status: 'warning', notes: [{ titleAr: 'خطأ تجويد — المد', detailAr: 'المد ناقص' }] },
-    '1:3': { status: 'missed', notes: [{ titleAr: 'كلمة لم تُقرأ', detailAr: 'لم يصل' }] },
-  };
-  const summary = buildHifdhSummary({
-    verses: [{ ayah: 1, words: ['ا', 'ب', 'ج', 'د'] }],
-    visitedAyahs: [1, 1],
-    revealedKeys: new Set(['1:1', '1:2', '1:3']),
-    hintedKeys: new Set(['1:3']),
-    wordFeedbackByKey,
-    wordCountOfAyah: () => 4,
-  });
-  assert.equal(summary.totalEvaluatedWords, 3);
-  assert.equal(summary.matchedCount, 1);
-  assert.equal(summary.tajweedWarningsCount, 1);
-  assert.equal(summary.missedCount, 1);
-  assert.equal(summary.hintsCount, 0, 'a hinted word that also has a verdict is not a hint');
-  assert.equal(summary.accuracyPct, 33);
-  assert.equal(summary.ayahsRecited, 1);
-  assert.deepEqual(summary.weakSpots.map((w) => [w.wordKey, w.reason, w.text]), [
-    ['1:2', 'tajweed', 'ج'],
-    ['1:3', 'missed', 'د'],
-  ]);
-  const hintedOnly = buildHifdhSummary({
-    verses: [{ ayah: 1, words: ['ا', 'ب'] }],
-    visitedAyahs: [1],
-    revealedKeys: new Set(),
-    hintedKeys: new Set(['1:1']),
-    wordFeedbackByKey: {},
-    wordCountOfAyah: () => 2,
-  });
-  assert.equal(hintedOnly.hintsCount, 1);
-  assert.equal(hintedOnly.totalEvaluatedWords, 0);
-  assert.deepEqual(buildHifdhSummary({ verses, visitedAyahs: [], revealedKeys: new Set(), hintedKeys: new Set(), wordFeedbackByKey: {} }), {
-    weakSpots: [], accuracyPct: 0, matchedCount: 0, missedCount: 0, hintsCount: 0, tajweedWarningsCount: 0, ayahsRecited: 0, totalEvaluatedWords: 0, reviewItems: [],
-  });
 });
 
 test('shell helpers: engine keys are placed on the track by counting engine words', () => {

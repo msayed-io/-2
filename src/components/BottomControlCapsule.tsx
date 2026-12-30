@@ -1,5 +1,6 @@
 import type { MutableRefObject } from 'react';
-import { Eye, EyeOff } from 'lucide-react';
+import { Eye, EyeOff, MicVocal } from 'lucide-react';
+import { toArabicDigits } from '../correction/quranCoordinate';
 import type { EngineReadinessPhase } from '../ui/recitationShell';
 import { VoiceOrb, type VoiceOrbState } from './VoiceOrb';
 import {
@@ -24,6 +25,11 @@ interface BottomControlCapsuleProps {
   onOrbClick: () => void;
   onOpenSurahs: () => void;
   onOpenSettings: () => void;
+  /** Shown with the listening capsule only (Natlu `BottomActionBar`, recitation mode, mic_bar.dart:241‑273). */
+  onOpenTajweed?: () => void;
+  onOpenMistakes?: () => void;
+  tajweedOn?: boolean;
+  mistakeCount?: number;
 }
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 14.5;
@@ -78,6 +84,10 @@ export function BottomControlCapsule({
   onOrbClick,
   onOpenSurahs,
   onOpenSettings,
+  onOpenTajweed,
+  onOpenMistakes,
+  tajweedOn = false,
+  mistakeCount = 0,
 }: BottomControlCapsuleProps) {
   const isActive = orbState === 'listen' || orbState === 'think';
   const percent = downloadPercent === null ? null : Math.max(0, Math.min(100, downloadPercent));
@@ -96,6 +106,44 @@ export function BottomControlCapsule({
           data-shell-state={readinessPhase}
           className="solo-capsule-enter pointer-events-auto flex items-center justify-center"
         >
+          {/* While the capsule is there, the tools stand beside it as in Natlu's bar (mic_bar.dart:213‑273):
+              the microphone at the end of the row, then «التجويد», then «الأخطاء» in the reading direction.
+              A switched-on tool is filled; the count follows the mistakes, never the other way round. */}
+          <div dir="rtl" className="pointer-events-auto me-1.5 flex items-center gap-1.5" data-testid="recitation-tools">
+            <button
+              type="button"
+              aria-pressed={tajweedOn}
+              aria-label="أحكام التجويد"
+              title="أحكام التجويد"
+              data-testid="dock-tajweed"
+              data-active={tajweedOn ? 'true' : 'false'}
+              onClick={onOpenTajweed}
+              className={`inline-flex h-[45px] w-[45px] shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors focus-visible:outline-1 focus-visible:outline-white/70 ${
+                tajweedOn ? 'bg-white text-black' : 'bg-[#161616] text-white hover:bg-[#242424]'
+              }`}
+            >
+              <MicVocal className="h-[21px] w-[21px]" strokeWidth={tajweedOn ? 2.4 : 1.75} />
+            </button>
+            <button
+              type="button"
+              aria-label="الأخطاء"
+              data-testid="dock-mistakes"
+              onClick={onOpenMistakes}
+              className="inline-flex h-[45px] shrink-0 cursor-pointer items-center gap-2 rounded-full bg-[#161616] px-4 text-white transition-colors hover:bg-[#242424] focus-visible:outline-1 focus-visible:outline-white/70"
+            >
+              <span dir="rtl" className="whitespace-nowrap text-[13.5px] font-semibold leading-none">الأخطاء</span>
+              {mistakeCount > 0 && (
+                <span
+                  dir="rtl"
+                  data-testid="dock-mistakes-count"
+                  className="rounded-full px-[7px] py-[3px] text-[12.5px] font-semibold leading-none"
+                  style={{ backgroundColor: 'rgba(252, 165, 165, 0.20)', color: '#FCA5A5' }}
+                >
+                  {toArabicDigits(mistakeCount)}
+                </span>
+              )}
+            </button>
+          </div>
           <VoiceOrb
             state={orbState}
             readinessLabelAr={readinessLabelAr}

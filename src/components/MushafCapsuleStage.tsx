@@ -1,28 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  BookOpen,
-  Check,
-  CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  RotateCcw,
-  SkipForward,
-  Square,
-  Volume2,
-  X,
-  XCircle,
-} from 'lucide-react';
 import type { AyahVerse, ChapterMeta } from '../data/quranLoader';
 import {
-  MADD_CLASS_LABELS_AR,
   resolveCapsuleActiveWordKey,
   resolveCapsuleTransitionMs,
   toArabicIndic,
   type LiveTrackingSnapshot,
-  type LiveWordMatchStatus,
-  type MasterySummary,
-  type WordFeedbackItem,
+  type CorrectionApi,
 } from '../ui/recitationShell';
 import { computeOpticalCapsuleRect, type CapsuleRect } from '../ui/capsuleGeometry';
 import {
@@ -55,11 +38,10 @@ interface MushafCapsuleStageProps {
   qcfLayoutLoading: boolean;
   verses: AyahVerse[];
   selectedAyah: number;
-  totalVersesCount: number;
   listening: boolean;
   tracking: LiveTrackingSnapshot | null;
-  wordFeedbackByKey: Record<string, WordFeedbackItem>;
-  masterySummary?: MasterySummary | null;
+  /** Verdicts, notes and the cards of the ported correction system, fed live by the engine. */
+  correction: CorrectionApi;
   hifdhMode: boolean;
   revealedKeys: ReadonlySet<string>;
   hintedKeys: ReadonlySet<string>;
@@ -69,16 +51,12 @@ interface MushafCapsuleStageProps {
   loadingAyahKey: string | null;
   onToggleAyahAudio: (surah: number, ayah: number) => void;
   onPlayAyahAudio: (surah: number, ayah: number) => void;
-  onDismissWordFeedback: (wordKey: string) => void;
-  onSelectAyah: (ayah: number) => void;
+  /** `QuranInteractionService.handleWordTap` on a word of the page (application word index). */
+  onWordTap: (surah: number, ayah: number, wordIndex: number) => void;
   onSelectPage: (page: number) => void;
   onSelectSurahAyah: (surah: number, ayah: number, wordIndex: number) => void;
-  onSelectManualWord: (ayah: number, wordIndex: number) => void;
   onPeekWord: (wordKey: string) => void;
   onToggleAnchorHidden: (ayah: number) => void;
-  onSkipToNextAyah: (nextAyah: number) => void;
-  onRetryFromWord: (ayah: number, wordIndex: number) => void;
-  onOpenRules: () => void;
 }
 
 const BISMILLAH_QPC_HAFS = 'بِسۡمِ ٱللَّهِ ٱلرَّحۡمَٰنِ ٱلرَّحِيمِ';
@@ -180,11 +158,9 @@ export function MushafCapsuleStage({
   qcfPageLayout,
   verses,
   selectedAyah,
-  totalVersesCount,
   listening,
   tracking,
-  wordFeedbackByKey,
-  masterySummary,
+  correction,
   hifdhMode,
   revealedKeys,
   hintedKeys,
@@ -194,16 +170,11 @@ export function MushafCapsuleStage({
   loadingAyahKey,
   onToggleAyahAudio,
   onPlayAyahAudio,
-  onDismissWordFeedback,
-  onSelectAyah,
+  onWordTap,
   onSelectPage,
   onSelectSurahAyah,
-  onSelectManualWord,
   onPeekWord,
   onToggleAnchorHidden,
-  onSkipToNextAyah,
-  onRetryFromWord,
-  onOpenRules,
 }: MushafCapsuleStageProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const activePaneRef = useRef<HTMLDivElement | null>(null);
@@ -216,7 +187,6 @@ export function MushafCapsuleStage({
   const prevRectRef = useRef<CapsuleRect | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
-  const awaitAutoSurfaceRef = useRef<boolean>(false);
   const suppressClickRef = useRef<boolean>(false);
   const settleTimerRef = useRef<number | null>(null);
   const pendingCommitPageRef = useRef<number | null>(null);
@@ -240,7 +210,6 @@ export function MushafCapsuleStage({
   });
   const [viewportWidth, setViewportWidth] = useState<number>(360);
   const [capsuleRect, setCapsuleRect] = useState<CapsuleRect | null>(null);
-  const [activePopoverKey, setActivePopoverKey] = useState<string | null>(null);
   const [peekPage, setPeekPage] = useState<number | null>(null);
   const [isDraggingUI, setIsDraggingUI] = useState<boolean>(false);
 
@@ -421,7 +390,6 @@ export function MushafCapsuleStage({
   }, [selectedAyah, tracking, verses]);
 
   const subwordProgress = tracking?.subwordProgress ?? (listening ? 0.14 : 1);
-  const liveCommitted = tracking?.committedWords ?? {};
 
   const updateCapsulePosition = useCallback(() => {
     const block = pageBlockRef.current;
@@ -517,25 +485,6 @@ export function MushafCapsuleStage({
     }
   }, []);
 
-  // Post-take review surface (unchanged behavior)
-  useEffect(() => {
-    if (listening) {
-      awaitAutoSurfaceRef.current = true;
-      setActivePopoverKey(null);
-      return;
-    }
-    if (awaitAutoSurfaceRef.current && masterySummary && masterySummary.weakSpots.length > 0) {
-      awaitAutoSurfaceRef.current = false;
-      if (hifdhMode) return;
-      const first =
-        masterySummary.weakSpots.find((ws) => verses.some((v) => v.ayah === ws.ayah)) ??
-        masterySummary.weakSpots[0];
-      if (first) {
-        setActivePopoverKey(first.wordKey);
-      }
-    }
-  }, [hifdhMode, listening, masterySummary, verses]);
-
   const cancelLongPress = useCallback(() => {
     if (longPressTimerRef.current !== null) {
       window.clearTimeout(longPressTimerRef.current);
@@ -545,7 +494,7 @@ export function MushafCapsuleStage({
 
   // Real-time Pointer-driven RTL Mushaf Page-Turner (supports touch swipe + desktop mouse drag)
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (listening || activePopoverKey || pendingCommitPageRef.current !== null) return;
+    if (listening || pendingCommitPageRef.current !== null) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
     if (settleTimerRef.current !== null) {
@@ -693,9 +642,6 @@ export function MushafCapsuleStage({
     }, 60);
   };
 
-  const activeFeedbackItem = activePopoverKey ? wordFeedbackByKey[activePopoverKey] : null;
-  const liveStatusOfPopover = activePopoverKey ? liveCommitted[activePopoverKey] : undefined;
-
   const renderWordToken = (w: MushafPageWord, interactive: boolean) => {
     const isEndMarker = w.char_type_name === 'end';
     const isActiveSurah = !chapter || w.surah === chapter.id;
@@ -753,24 +699,15 @@ export function MushafCapsuleStage({
       );
     }
 
-    const fb = wKey ? wordFeedbackByKey[wKey] : undefined;
-    const liveStatus: LiveWordMatchStatus | undefined = wKey ? liveCommitted[wKey] : undefined;
-    const effectiveStatus: LiveWordMatchStatus | undefined = fb
-      ? fb.status
-      : liveStatus === 'matched'
-        ? 'matched'
-        : undefined;
+    // The word wears the ink of its verdict (`MushafView._dress`, mushaf_view.dart:301‑346): green,
+    // yellow or red once it is recited, and nothing before.
+    const verdict = wKey ? correction.verdictOf(w.surah, w.ayah, wordIndex) : null;
 
     const isFirstWordAnchor = wordIndex === 0;
     const isHinted = wKey ? hintedKeys.has(wKey) : false;
     // Hifdh: a hidden word is revealed the moment the engine places the reciter on it or rules on it.
     const isRevealedByRecite = wKey
-      ? revealedKeys.has(wKey) ||
-        liveStatus === 'matched' ||
-        liveStatus === 'warning' ||
-        liveStatus === 'missed' ||
-        Boolean(fb) ||
-        Boolean(tracking?.placedWords?.[wKey])
+      ? revealedKeys.has(wKey) || verdict !== null || Boolean(tracking?.placedWords?.[wKey])
       : false;
     const isMasked =
       Boolean(wKey) &&
@@ -784,17 +721,15 @@ export function MushafCapsuleStage({
     let toneClass = 'text-white';
     if (isMasked) {
       toneClass = isPausePrompt ? 'hifdh-mask-pill hifdh-pause-prompt' : 'hifdh-mask-pill';
-    } else if (isHinted && (!fb || fb.status === 'matched')) {
+    } else if (isHinted && verdict === null) {
       toneClass =
         'text-[#93C5FD] underline decoration-[#60A5FA]/70 decoration-2 underline-offset-[6px]';
-    } else if (effectiveStatus === 'matched') {
+    } else if (verdict === 'correct') {
       toneClass = 'text-[#86EFAC]';
-    } else if (effectiveStatus === 'warning') {
-      toneClass =
-        'text-[#FCD34D] underline decoration-[#FBBF24] decoration-wavy decoration-1 underline-offset-[6px]';
-    } else if (effectiveStatus === 'missed') {
-      toneClass =
-        'text-[#FCA5A5] underline decoration-[#F87171] decoration-1 underline-offset-[6px]';
+    } else if (verdict === 'tajweedWarning') {
+      toneClass = 'text-[#FCD34D]';
+    } else if (verdict === 'skipped') {
+      toneClass = 'text-[#FCA5A5]';
     }
 
     return (
@@ -816,7 +751,7 @@ export function MushafCapsuleStage({
         data-qpc-hafs={interactive ? w.text_qpc_hafs : undefined}
         data-masked={isMasked ? 'true' : 'false'}
         data-hinted={isHinted ? 'true' : 'false'}
-        data-status={effectiveStatus ?? 'none'}
+        data-verdict={verdict ?? 'none'}
         data-pause-prompt={isPausePrompt ? 'true' : 'false'}
         onPointerDown={
           interactive
@@ -856,16 +791,7 @@ export function MushafCapsuleStage({
                   onPeekWord(wKey);
                   return;
                 }
-                if (wKey && fb) {
-                  setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
-                  return;
-                }
-                if (wKey && liveStatus && liveStatus !== 'matched') {
-                  setActivePopoverKey((prev) => (prev === wKey ? null : wKey));
-                  return;
-                }
-                onSelectAyah(w.ayah);
-                onSelectManualWord(w.ayah, wordIndex);
+                onWordTap(w.surah, w.ayah, wordIndex);
               }
             : undefined
         }
@@ -874,12 +800,12 @@ export function MushafCapsuleStage({
             ? `كلمة مخفية — الآية ${toArabicIndic(w.ayah)}`
             : isHinted
               ? `${w.text_qpc_hafs} — تلميح`
-              : effectiveStatus === 'matched'
-                ? `${w.text_qpc_hafs} — متطابقة`
-                : effectiveStatus === 'warning'
-                  ? `${w.text_qpc_hafs} — تنبيه تجويد`
-                  : effectiveStatus === 'missed'
-                    ? `${w.text_qpc_hafs} — موضع للمراجعة`
+              : verdict === 'correct'
+                ? `${w.text_qpc_hafs} — صحيحة`
+                : verdict === 'tajweedWarning'
+                  ? `${w.text_qpc_hafs} — ملاحظة تجويد`
+                  : verdict === 'skipped'
+                    ? `${w.text_qpc_hafs} — خطأ`
                     : w.text_qpc_hafs
         }
         className={`mushaf-glyph-btn relative inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap border-0 bg-transparent p-0 align-baseline leading-none focus-visible:outline-1 focus-visible:outline-white/60 ${toneClass}`}
@@ -1125,251 +1051,6 @@ export function MushafCapsuleStage({
         )}
       </div>
 
-      {/* Weak-Spot Review Pill (shown only when idle AND user actually has post-recitation spots) */}
-      {!listening && !activePopoverKey && masterySummary && masterySummary.weakSpots.length > 0 && (
-        <div
-          className="pointer-events-none fixed inset-x-4 z-20 flex justify-center"
-          style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 78px)' }}
-        >
-          <button
-            type="button"
-            data-testid="weak-spots-queue-pill"
-            onClick={() => {
-              const first = masterySummary.weakSpots[0];
-              if (!first) return;
-              onSelectAyah(first.ayah);
-              setActivePopoverKey(first.wordKey);
-            }}
-            className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-[#161616] px-4 py-2 text-xs font-semibold text-[#FCD34D]"
-          >
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>مواضع المراجعة ({toArabicIndic(masterySummary.weakSpots.length)})</span>
-          </button>
-        </div>
-      )}
-
-      {/* Clickable Educational Feedback Popover */}
-      {(activeFeedbackItem || liveStatusOfPopover) && activePopoverKey && (
-        <div
-          role="dialog"
-          aria-label="تفاصيل تقييم الكلمة"
-          data-testid="word-review-popover"
-          className="fixed inset-x-4 z-30 mx-auto max-w-md rounded-2xl bg-[#161616] p-4 text-white"
-          style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 78px)' }}
-        >
-          {(() => {
-            const status = activeFeedbackItem?.status ?? liveStatusOfPopover ?? 'matched';
-            const [ayahStr, wordStr] = activePopoverKey.split(':');
-            const ayahNum = Number(ayahStr);
-            const wordIdx = Number(wordStr);
-            const surahNum = chapter?.id ?? 1;
-            const ayahAudioKey = `${surahNum}:${ayahNum}`;
-            const isPlayingThisAyah =
-              playingAyahKey === ayahAudioKey || loadingAyahKey === ayahAudioKey;
-            const hasUnverifiedNotes = Boolean(
-              activeFeedbackItem?.notes.some((n) => n.unverified),
-            );
-            const insight = activeFeedbackItem?.acousticInsight;
-            const weakSpots = masterySummary?.weakSpots ?? [];
-            const curWeakIdx = weakSpots.findIndex((ws) => ws.wordKey === activePopoverKey);
-            const stepToWeakSpot = (idx: number) => {
-              const target = weakSpots[idx];
-              if (!target) return;
-              onSelectAyah(target.ayah);
-              setActivePopoverKey(target.wordKey);
-            };
-
-            return (
-              <>
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    {status === 'matched' && (
-                      <CheckCircle2 className="h-5 w-5 shrink-0 text-[#10B981]" />
-                    )}
-                    {status === 'warning' && (
-                      <AlertTriangle className="h-5 w-5 shrink-0 text-[#F59E0B]" />
-                    )}
-                    {status === 'missed' && (
-                      <XCircle className="h-5 w-5 shrink-0 text-[#EF4444]" />
-                    )}
-                    <div>
-                      <h3 className="text-sm font-bold">
-                        {status === 'matched'
-                          ? 'نطق متطابق'
-                          : status === 'warning'
-                            ? 'تنبيه نطق أو تجويد (آلي)'
-                            : 'موضع للمراجعة أو التخطي'}
-                      </h3>
-                      <p className="text-[11px] text-[#BCBCBC]">
-                        الآية {toArabicIndic(ayahNum)} · الكلمة {toArabicIndic(wordIdx + 1)}
-                        {!activeFeedbackItem && ' · تتبع مباشر'}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    {weakSpots.length > 1 && curWeakIdx >= 0 && (
-                      <div className="inline-flex items-center gap-0.5 rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-white">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            stepToWeakSpot((curWeakIdx - 1 + weakSpots.length) % weakSpots.length)
-                          }
-                          aria-label="الموضع السابق للمراجعة"
-                          className="rounded-full p-0.5 hover:bg-white/15"
-                        >
-                          <ChevronRight className="h-3 w-3" />
-                        </button>
-                        <span className="tabular-nums px-1">
-                          {toArabicIndic(curWeakIdx + 1)}/{toArabicIndic(weakSpots.length)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => stepToWeakSpot((curWeakIdx + 1) % weakSpots.length)}
-                          aria-label="الموضع التالي للمراجعة"
-                          className="rounded-full p-0.5 hover:bg-white/15"
-                        >
-                          <ChevronLeft className="h-3 w-3" />
-                        </button>
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setActivePopoverKey(null)}
-                      aria-label="إغلاق تفاصيل الكلمة"
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#BCBCBC] hover:bg-white/10"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-
-                {activeFeedbackItem && activeFeedbackItem.notes.length > 0 ? (
-                  <ul className="mt-2.5 space-y-1.5">
-                    {activeFeedbackItem.notes.map((n, idx) => (
-                      <li key={idx} className="rounded-xl bg-white/8 px-3 py-2 text-xs leading-relaxed">
-                        <div className="font-semibold">{n.titleAr}</div>
-                        <p className="mt-0.5 text-[#BCBCBC]">{n.detailAr}</p>
-                        {n.ruleCategory && (
-                          <button
-                            type="button"
-                            onClick={onOpenRules}
-                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#93C5FD] underline"
-                          >
-                            <BookOpen className="h-3.5 w-3.5" />
-                            <span>موضع القاعدة في كتب التجويد</span>
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                ) : !activeFeedbackItem ? (
-                  <p className="mt-2 text-xs text-[#BCBCBC]">
-                    تم رصد اختلاف صوتي لحظي أثناء التتبع؛ يُعتمد التقييم المعاير النهائي فور إيقاف التلاوة.
-                  </p>
-                ) : (
-                  <p className="mt-2 text-xs text-[#BCBCBC]">
-                    لم تُسجَّل ملاحظات تجويد أو تشكيل في هذه الكلمة ضمن مستوى الدقة المحدد.
-                  </p>
-                )}
-
-                {insight && (insight.durationMs !== null || insight.maddTelemetry.length > 0) && (
-                  <div
-                    data-testid="acoustic-telemetry-row"
-                    className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[#BCBCBC]"
-                  >
-                    {insight.durationMs !== null && (
-                      <span className="tabular-nums rounded-full bg-white/8 px-2.5 py-0.5">
-                        الزمن الصوتي: {toArabicIndic(insight.durationMs)} مللي ثانية
-                      </span>
-                    )}
-                    {insight.totalPhonemes > 0 && (
-                      <span className="tabular-nums rounded-full bg-white/8 px-2.5 py-0.5">
-                        وحدات النطق: {toArabicIndic(insight.alignedPhonemes)}/
-                        {toArabicIndic(insight.totalPhonemes)}
-                      </span>
-                    )}
-                    {insight.maddTelemetry.map((mt, mIdx) => (
-                      <span key={mIdx} className="tabular-nums rounded-full bg-white/8 px-2.5 py-0.5">
-                        {MADD_CLASS_LABELS_AR[mt.maddClass]}:{' '}
-                        {mt.measuredCount !== null
-                          ? `${toArabicIndic(mt.measuredCount)} حركات`
-                          : '—'}
-                        {mt.ratioToShortVowel !== null ? ` (${mt.ratioToShortVowel}×)` : ''}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {hasUnverifiedNotes && (
-                  <p className="mt-2 text-[11px] leading-snug text-[#BCBCBC]">
-                    ملاحظة آلية أولية غير متحقق منها بعد — قد تخطئ، ولا تغني عن التلقي على الشيخ المتقن.
-                  </p>
-                )}
-
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActivePopoverKey(null);
-                      onRetryFromWord(ayahNum, wordIdx);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-black"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>إعادة من هنا</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="popover-listen-ayah-btn"
-                    onClick={() => onToggleAyahAudio(surahNum, ayahNum)}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white"
-                  >
-                    {isPlayingThisAyah ? (
-                      <>
-                        <Square className="h-3 w-3 fill-current" />
-                        <span>إيقاف التلاوة</span>
-                      </>
-                    ) : (
-                      <>
-                        <Volume2 className="h-3.5 w-3.5" />
-                        <span>استماع للآية</span>
-                      </>
-                    )}
-                  </button>
-                  {status !== 'matched' && (
-                    <button
-                      type="button"
-                      data-testid="popover-dismiss-error-btn"
-                      onClick={() => {
-                        const target = activePopoverKey;
-                        setActivePopoverKey(null);
-                        onDismissWordFeedback(target);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white"
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                      <span>تجاهل الملاحظة</span>
-                    </button>
-                  )}
-                  {ayahNum < totalVersesCount && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActivePopoverKey(null);
-                        onSkipToNextAyah(ayahNum + 1);
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-medium text-white"
-                    >
-                      <SkipForward className="h-3.5 w-3.5" />
-                      <span>الآية {toArabicIndic(ayahNum + 1)}</span>
-                    </button>
-                  )}
-                </div>
-              </>
-            );
-          })()}
-        </div>
-      )}
     </div>
   );
 }

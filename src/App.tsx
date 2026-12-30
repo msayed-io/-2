@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
-  Download,
   Eye,
   EyeOff,
   FileText,
-  Play,
   X,
 } from 'lucide-react';
 import { BottomControlCapsule } from './components/BottomControlCapsule';
-import { HifdhSummaryCard } from './components/HifdhSummaryCard';
+import { ErrorDetailSheet } from './components/correction/ErrorDetailSheet';
+import { MistakeLogSheet } from './components/correction/MistakeLogSheet';
+import { TajweedRulesSheet } from './components/correction/TajweedRulesSheet';
 import { MaterialKeyboardArrowDownIcon } from './components/MaterialIcons';
 import { MushafCapsuleStage } from './components/MushafCapsuleStage';
 import { SourcesView } from './components/SourcesView';
@@ -23,17 +23,13 @@ import {
   type ChapterMeta,
 } from './data/quranLoader';
 import {
-  buildHifdhSummary,
   findNextHiddenWordKey,
   PAUSE_PROMPT_MS,
-  PRESET_LABELS_AR,
   resolveSafeAutoPageTarget,
   shouldShowPausePrompt,
   toArabicIndic,
-  type HifdhSessionSummary,
-  type SitePreset,
-  type StreamingContextMode,
 } from './ui/recitationShell';
+import { useValue } from './components/correction/useNotifier';
 import { useQcfFont } from './hooks/useQcfFont';
 import { useRecitationShell } from './ui/recitationShell';
 import {
@@ -80,14 +76,10 @@ export default function App() {
   const [hintedKeys, setHintedKeys] = useState<Set<string>>(() => new Set());
   const [hiddenAnchorAyahs, setHiddenAnchorAyahs] = useState<Set<number>>(() => new Set());
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [hifdhSummary, setHifdhSummary] = useState<HifdhSessionSummary | null>(null);
-  const [awaitingHifdhSummary, setAwaitingHifdhSummary] = useState<boolean>(false);
   const [reciterId, setReciterIdState] = useState<ReciterId>(readStoredReciterId);
-  const [selfCheckRunning, setSelfCheckRunning] = useState<boolean>(false);
   /** A start pressed while the engine was preparing: fires the instant the engine is ready. */
   const [startPending, setStartPending] = useState<boolean>(false);
 
-  const prevListeningRef = useRef<boolean>(false);
   const sdk = useRecitationShell();
   const sdkRef = useRef(sdk);
   sdkRef.current = sdk;
@@ -180,41 +172,6 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [hifdhMode, sdk.listening]);
 
-  useEffect(() => {
-    const wasListening = prevListeningRef.current;
-    prevListeningRef.current = sdk.listening;
-    if (wasListening && !sdk.listening && hifdhMode) {
-      setAwaitingHifdhSummary(true);
-    }
-  }, [hifdhMode, sdk.listening]);
-
-  useEffect(() => {
-    if (!awaitingHifdhSummary || sdk.evaluating) return;
-    setAwaitingHifdhSummary(false);
-    const summary = buildHifdhSummary({
-      verses,
-      visitedAyahs: sdk.tracking?.visitedAyahs ?? [selectedAyah],
-      revealedKeys,
-      hintedKeys,
-      wordFeedbackByKey: sdk.wordFeedbackState.byWordKey,
-      wordCountOfAyah: (ayah) => sdk.appWordCountOfAyah(selectedSurah, ayah),
-    });
-    if (summary.totalEvaluatedWords > 0) {
-      setHifdhSummary(summary);
-    }
-  }, [
-    awaitingHifdhSummary,
-    hintedKeys,
-    revealedKeys,
-    sdk,
-    sdk.evaluating,
-    sdk.tracking?.visitedAyahs,
-    sdk.wordFeedbackState.byWordKey,
-    selectedAyah,
-    selectedSurah,
-    verses,
-  ]);
-
   // Sync selectedSurah/selectedAyah whenever page layout resolves
   useEffect(() => {
     if (sdk.listening || !qcfFont.pageLayout) return;
@@ -278,15 +235,12 @@ export default function App() {
   const resetHifdhSession = useCallback(() => {
     setRevealedKeys(new Set());
     setHintedKeys(new Set());
-    setHifdhSummary(null);
-    setAwaitingHifdhSummary(false);
   }, []);
 
   const handleSelectPage = useCallback(
     (pageNumber: number) => {
       ayahAudio.stop();
       const clamped = Math.max(1, Math.min(QCF_TOTAL_PAGES, Math.trunc(pageNumber)));
-      sdk.clearFeedback();
       resetHifdhSession();
       setHiddenAnchorAyahs(new Set());
       setCurrentPage(clamped);
@@ -369,7 +323,6 @@ export default function App() {
 
   const handleSelectSurah = (id: number) => {
     ayahAudio.stop();
-    sdk.clearFeedback();
     resetHifdhSession();
     setHiddenAnchorAyahs(new Set());
     const ch = chapters.find((c) => c.id === id);
@@ -383,7 +336,6 @@ export default function App() {
 
   const handleSelectSurahAyah = (surah: number, ayah: number, wordIndex: number) => {
     ayahAudio.stop();
-    sdk.clearFeedback();
     resetHifdhSession();
     setHiddenAnchorAyahs(new Set());
     setSelectedSurah(surah);
@@ -391,20 +343,50 @@ export default function App() {
     sdk.setManualCursor(ayah, wordIndex, surah);
   };
 
-  const handleSelectAyah = (ayah: number) => {
-    setSelectedAyah(ayah);
-    if (!sdk.listening) {
-      sdk.setManualCursor(ayah, 0);
-    }
-  };
-
   const handleToggleHifdh = () => {
     setHifdhMode((prev) => {
       const next = !prev;
       if (next) resetHifdhSession();
-      else setHifdhSummary(null);
       return next;
     });
+  };
+
+  const surahName = useCallback(
+    (id: number) => chapters.find((c) => c.id === id)?.nameArabic ?? '',
+    [chapters],
+  );
+  const mistakeCount = useValue(sdk.correction.log.count);
+
+  /**
+   * `DialogService.handleWordTap` (dialog_service.dart:199‑264): a yellow word with notes opens them
+   * once its ayah is where the reader is (idle, it first takes the reader there); any other word
+   * takes the reader to its ayah, or plays its sound once there.
+   */
+  const handleWordTap = (surah: number, ayah: number, wordIndex: number) => {
+    const { correction } = sdk;
+    const isAlreadySelected = selectedSurah === surah && selectedAyah === ayah;
+    const hasNotes = (correction.errorsOf(surah, ayah, wordIndex)?.length ?? 0) > 0;
+    if (hasNotes) {
+      if (!sdk.listening && !isAlreadySelected) {
+        selectAyah(surah, ayah);
+        return;
+      }
+      correction.openNotes(surah, ayah, wordIndex);
+      return;
+    }
+    if (!isAlreadySelected) {
+      selectAyah(surah, ayah);
+      return;
+    }
+    void correction.playWordAt(surah, ayah, wordIndex);
+  };
+
+  /** `DialogService.selectAyah` (dialog_service.dart:177‑197). */
+  const selectAyah = (surah: number, ayah: number) => {
+    ayahAudio.stop();
+    setSelectedSurah(surah);
+    setSelectedAyah(ayah);
+    sdk.setManualCursor(ayah, 0, surah);
   };
 
   const handlePeekWord = useCallback((wordKey: string) => {
@@ -457,12 +439,6 @@ export default function App() {
       setStartPending(false);
     }
   }, [sdk.readinessPhase, sdk.start, startPending]);
-
-  const handleRetryHifdh = () => {
-    ayahAudio.stop();
-    resetHifdhSession();
-    setSelectedAyah(1);
-  };
 
   return (
     <div className="relative h-dvh w-full overflow-hidden bg-black text-white">
@@ -523,11 +499,9 @@ export default function App() {
           qcfLayoutLoading={qcfFont.layoutLoading}
           verses={verses}
           selectedAyah={selectedAyah}
-          totalVersesCount={currentChapter?.versesCount ?? verses.length}
           listening={sdk.listening}
           tracking={sdk.tracking}
-          wordFeedbackByKey={sdk.wordFeedbackState.byWordKey}
-          masterySummary={sdk.masterySummary}
+          correction={sdk.correction}
           hifdhMode={hifdhMode}
           revealedKeys={revealedKeys}
           hintedKeys={hintedKeys}
@@ -542,24 +516,11 @@ export default function App() {
           onPlayAyahAudio={(surah, ayah) => {
             ayahAudio.playAyah(surah, ayah);
           }}
-          onDismissWordFeedback={sdk.dismissWordFeedback}
-          onSelectAyah={handleSelectAyah}
           onSelectPage={handleSelectPage}
           onSelectSurahAyah={handleSelectSurahAyah}
-          onSelectManualWord={(ayah, wordIndex) => sdk.setManualCursor(ayah, wordIndex, selectedSurah)}
+          onWordTap={(surah, ayah, wordIndex) => handleWordTap(surah, ayah, wordIndex)}
           onPeekWord={handlePeekWord}
           onToggleAnchorHidden={handleToggleAnchorHidden}
-          onSkipToNextAyah={(nextAyah) => {
-            sdk.clearFeedback();
-            setSelectedAyah(nextAyah);
-            sdk.setManualCursor(nextAyah, 0, selectedSurah);
-          }}
-          onRetryFromWord={(ayah, wordIndex) => {
-            ayahAudio.stop();
-            setSelectedAyah(ayah);
-            sdk.setManualCursor(ayah, wordIndex, selectedSurah);
-          }}
-          onOpenRules={() => setActiveSheet('rules')}
         />
       </main>
 
@@ -645,14 +606,43 @@ export default function App() {
         onOrbClick={handleOrbClick}
         onOpenSurahs={() => setActiveSheet('surahs')}
         onOpenSettings={() => setActiveSheet('settings')}
+        onOpenTajweed={sdk.correction.openTajweed}
+        onOpenMistakes={sdk.correction.openMistakes}
+        tajweedOn={sdk.correction.settings.isTajweedMode}
+        mistakeCount={mistakeCount}
       />
 
-      {/* Hifdh Session Summary Card */}
-      {hifdhSummary && (
-        <HifdhSummaryCard
-          summary={hifdhSummary}
-          onRetry={handleRetryHifdh}
-          onClose={() => setHifdhSummary(null)}
+      {/* «تصحيح التلاوة»: what is checked and what happens on a mistake (`DialogService.showTajweedSettings`). */}
+      {sdk.correction.sheet === 'tajweed' && (
+        <TajweedRulesSheet settings={sdk.correction.settings} canCheckQalqalah={sdk.correction.canCheckQalqalah} onClose={sdk.correction.closeSheet} />
+      )}
+
+      {/* «الأخطاء»: the words that went wrong, following the log while the microphone is open (`_openMistakes`). */}
+      {sdk.correction.sheet === 'mistakes' && (
+        <MistakeLogSheet
+          log={sdk.correction.log}
+          current={{ surah: selectedSurah, ayah: sdk.tracking?.activeAyah ?? selectedAyah }}
+          surahName={surahName}
+          onRecite={(surah, ayah) => {
+            ayahAudio.stop();
+            sdk.correction.reciteAgain(surah, ayah);
+          }}
+          onShowNotes={(mistake) => sdk.correction.showNotes(mistake.word.surah, mistake.word.ayah, mistake.word.wordInAyah)}
+          onClose={sdk.correction.closeSheet}
+        />
+      )}
+
+      {/* «ملاحظات التلاوة» on a word (`ErrorDetailDialog.show`); it closes over the mistakes card too. */}
+      {sdk.correction.notes && (
+        <ErrorDetailSheet
+          word=""
+          errors={sdk.correction.notesErrors ?? []}
+          surah={sdk.correction.notes.surah}
+          ayah={sdk.correction.notes.ayah}
+          wordIndex={sdk.correction.notes.wordInAyah}
+          isPlaying={sdk.correction.playingWordKey === `${sdk.correction.notes.surah}:${sdk.correction.notes.ayah}:${sdk.correction.notes.wordInAyah}`}
+          onPlayWord={() => void sdk.correction.playWord(sdk.correction.notes!.surah, sdk.correction.notes!.ayah, sdk.correction.notes!.wordInAyah)}
+          onClose={sdk.correction.closeNotes}
         />
       )}
 
@@ -732,77 +722,6 @@ export default function App() {
                     </option>
                   ))}
                 </select>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
-                <div>
-                  <h2 className="text-sm font-bold text-white">دقة التقييم المعاير</h2>
-                  <p className="text-[11px] text-[#BCBCBC]">
-                    يُطبّق فوريّاً على الملاحظات والتنبيهات المسجّلة
-                  </p>
-                </div>
-                <select
-                  aria-label="مستوى الدقة"
-                  data-testid="preset-select"
-                  value={sdk.preset}
-                  onChange={(e) => sdk.setPreset(e.target.value as SitePreset)}
-                  className="cursor-pointer rounded-full bg-[#242424] px-4 py-1.5 text-xs font-medium text-white"
-                >
-                  {(['strict', 'balanced', 'sensitive', 'very_sensitive'] as SitePreset[]).map(
-                    (p) => (
-                      <option key={p} value={p}>
-                        {PRESET_LABELS_AR[p].title}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
-                <div>
-                  <h2 className="text-sm font-bold text-white">وضع سياق النموذج</h2>
-                  <p className="text-[11px] text-[#BCBCBC]">
-                    اختيار التوازن بين عمق السياق الصوتي وسرعة التدفق اللحظي
-                  </p>
-                </div>
-                <select
-                  aria-label="وضع سياق النموذج"
-                  data-testid="context-mode-select"
-                  value={sdk.contextMode}
-                  onChange={(e) => sdk.setContextMode(e.target.value as StreamingContextMode)}
-                  className="cursor-pointer rounded-full bg-[#242424] px-4 py-1.5 text-xs font-medium text-white"
-                >
-                  <option value="accurate">دقيق ومتوازن (التجويد والحركات)</option>
-                  <option value="fast">استجابة فورية (أسرع تدفق)</option>
-                </select>
-              </div>
-
-              <div className="space-y-3 border-t border-white/10 pt-3">
-                <div>
-                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-white">
-                    <span className="font-medium">فحص إبدال الحروف والحركات (تشمل قيد التحقق)</span>
-                    <input
-                      type="checkbox"
-                      data-testid="optin-unverified-toggle"
-                      checked={sdk.optInUnverified}
-                      onChange={(e) => sdk.setOptInUnverified(e.target.checked)}
-                      className="h-4 w-4 accent-white"
-                    />
-                  </label>
-                </div>
-
-                <div className="border-t border-white/10 pt-2.5">
-                  <label className="flex cursor-pointer items-center justify-between gap-3 text-xs text-white">
-                    <span className="font-medium">تضمين تنبيهات التجويد الأولية (المد والقلقلة والشدّة)</span>
-                    <input
-                      type="checkbox"
-                      data-testid="experimental-tajweed-toggle"
-                      checked={sdk.includeExperimentalTajweed}
-                      onChange={(e) => sdk.setIncludeExperimentalTajweed(e.target.checked)}
-                      className="h-4 w-4 accent-white"
-                    />
-                  </label>
-                </div>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3 text-xs">

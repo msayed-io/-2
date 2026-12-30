@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
-import type { AyahVerse } from '../data/quranLoader';
 import {
   engineRuntimeSupport,
   engineStatus,
@@ -9,8 +8,11 @@ import {
   isEngineBooted,
   prepareSdk,
   QURANLAB_KEY,
+  resetScorerBuffer,
   searchByVoice,
+  setEngineTajweedMode,
   setTargetRange,
+  setTargetWord,
   startListening,
   stopListening,
   subscribeEngineMessages,
@@ -20,12 +22,19 @@ import {
   type EngineMessage,
   type ModelInfo,
   type QuranWordKey,
-  type TrackerConfigJson,
   type VoiceSearchResult,
 } from '../quran-tarteel/engineService';
-import { feedbackItemForVerdict } from '../quran-tarteel/tajweedFeedback';
 import { appIndexToEngineWord, appWordCount, engineWordToAppIndex } from '../quran-tarteel/wordIndex';
 import type { VoiceSearchRequest } from '../quran-tarteel/voiceSearch';
+import { HighlightStore } from '../correction/highlightStore';
+import { MistakeLog } from '../correction/mistakeLog';
+import { RecitationSettings } from '../correction/recitationSettings';
+import { canCheckQalqalah, resolveTajweedConfig } from '../correction/tajweedConfig';
+import { Teacher, ECHO_MS, type TeacherHost, type TeacherWord } from '../correction/teacher';
+import { WebTeacherVoice, cutWord, ensureAyahAudio } from '../correction/teacherVoice';
+import { ensureSurahTiming } from '../correction/wordTiming';
+import type { ReciterErrorJson, WordEvaluationVerdict, WordJudged } from '../correction/types';
+import type { TrackerConfigJson } from '../quran-tarteel/quranTarteelBridge';
 
 export type EngineReadinessPhase =
   | 'booting'
@@ -35,15 +44,13 @@ export type EngineReadinessPhase =
   | 'unsupported'
   | 'error'
   | 'waiting_for_package';
-export type SitePreset = 'strict' | 'balanced' | 'sensitive' | 'very_sensitive';
-export type StreamingContextMode = 'accurate' | 'fast';
-export type LiveWordMatchStatus = 'matched' | 'warning' | 'missed';
 
 export interface LiveTrackingSnapshot {
   activeAyah: number;
   activeWordIndex: number;
   activeWordKey: string;
-  committedWords: Record<string, LiveWordMatchStatus>;
+  /** Engine verdicts of the words judged so far, keyed by application word key. */
+  committedWords: Record<string, WordEvaluationVerdict>;
   /** Words the engine has placed the reciter on (WordPlacementEvent), keyed like `committedWords`. */
   placedWords: Record<string, true>;
   visitedAyahs: number[];
@@ -52,39 +59,6 @@ export interface LiveTrackingSnapshot {
   subwordProgress?: number;
 }
 
-export interface WordFeedbackNote {
-  titleAr: string;
-  detailAr: string;
-  ruleCategory?: string | null;
-  unverified?: boolean;
-}
-
-export interface AcousticInsight {
-  durationMs: number | null;
-  totalPhonemes: number;
-  alignedPhonemes: number;
-  maddTelemetry: Array<{ maddClass: string; measuredCount: number | null; ratioToShortVowel: number | null }>;
-}
-
-export interface WordFeedbackItem {
-  status: LiveWordMatchStatus;
-  notes: WordFeedbackNote[];
-  acousticInsight?: AcousticInsight;
-}
-
-export interface MasterySummary {
-  weakSpots: Array<{ wordKey: string; ayah: number; wordIndex: number; text?: string; reason?: string; detailAr?: string }>;
-  accuracyPct: number;
-  matchedCount: number;
-  missedCount: number;
-  hintsCount: number;
-  tajweedWarningsCount: number;
-  ayahsRecited: number;
-  totalEvaluatedWords: number;
-  reviewItems: Array<{ wordKey: string; ayah: number; text?: string; reason: string; detailAr?: string }>;
-}
-
-export interface HifdhSessionSummary extends MasterySummary {}
 export interface ModelDownloadInfo {
   state: 'checking' | 'needs_download' | 'downloading' | 'warming' | 'ready' | 'error';
   percent: number;
@@ -93,16 +67,126 @@ export interface ModelDownloadInfo {
   storedBytes: number;
   error?: string | null;
 }
-export interface OriginCheckResult { ok: boolean; messageAr: string; checkedAt?: string }
-export interface SelfCheckReport { ok: boolean; messageAr: string; checks?: Array<{ name: string; ok: boolean; detail?: string }> }
-export interface TajweedDiagnosis { status: string; messageAr: string }
 export interface ModelRuntimeInfo { status: string; messageAr: string }
 
-export const PRESET_LABELS_AR: Record<SitePreset, { title: string }> = {
-  strict: { title: 'صارم' }, balanced: { title: 'متوازن' }, sensitive: { title: 'حساس' }, very_sensitive: { title: 'حساس جداً' },
-};
-export const PAUSE_PROMPT_MS = 1800;
-export const MADD_CLASS_LABELS_AR: Record<string, string> = { natural: 'مد طبيعي', wajib: 'مد واجب', jaiz: 'مد جائز', lazim: 'مد لازم' };
+/** The correction cards that open from the bottom (Natlu: `TajweedRulesDialog`, `MistakeLogSheet`, `ErrorDetailDialog`). */
+export type CorrectionSheet = 'none' | 'tajweed' | 'mistakes';
+
+/** What the notes card is about: a word by engine numbers (`wordInAyah` is 0‑based). */
+export interface NotesTarget {
+  surah: number;
+  ayah: number;
+  wordInAyah: number;
+}
+
+export interface RecitationShellApi {
+  status: EngineReadinessPhase;
+  readinessPhase: EngineReadinessPhase;
+  readinessLabelAr: string;
+  listening: boolean;
+  evaluating: boolean;
+  audioEnergyRef: MutableRefObject<number>;
+  activeSource: 'mic' | 'clip' | null;
+  tracking: LiveTrackingSnapshot | null;
+  modelDownload: ModelDownloadInfo;
+  modelInfo: ModelRuntimeInfo;
+  error: string | null;
+  engineVersion: string | null;
+  /** Opens a take from the manual cursor (or from where the previous take ended). */
+  start: () => Promise<void>;
+  /** Closes the failure message shown to the user (the next failure shows it again). */
+  dismissError: () => void;
+  /** Ends the open take (final flush to the scorer). Never resets the engine's buffer. */
+  stop: () => Promise<void>;
+  retryInit: () => Promise<void>;
+  setManualCursor: (ayah: number, wordIndex: number, surah?: number) => void;
+  /** Reciter audio is about to play: end the open take and remember to resume after it stops. */
+  pauseForAudio: () => Promise<void>;
+  /** Reciter audio stopped: resume the take that was paused for it, if any. */
+  resumeAfterAudio: () => Promise<void>;
+  searchByVoice: (request: VoiceSearchRequest, final: boolean) => Promise<VoiceSearchResult | null>;
+  /** Words of an ayah as this application's Mushaf prints them (engine count minus merged tokens). */
+  appWordCountOfAyah: (surah: number, ayah: number) => number | null;
+  correction: CorrectionApi;
+}
+
+/**
+ * The recitation‑correction system, ported from Natlu: word colours (`HighlightStore`), the
+ * mistake log, the tajweed settings, the teacher and the notes. Every item updates while the
+ * microphone is open; nothing waits for the take to end.
+ */
+export interface CorrectionApi {
+  settings: RecitationSettings;
+  log: MistakeLog;
+  store: HighlightStore;
+  /** Increments whenever a verdict, a note or the mistake log changed, so the page redraws. */
+  revision: number;
+  /** Verdict of a word by application index, or `null` when it was not judged. */
+  verdictOf: (surah: number, ayah: number, appIndex: number) => WordEvaluationVerdict | null;
+  /** Tajweed notes of a yellow word by application index; `null` for any other word. */
+  errorsOf: (surah: number, ayah: number, appIndex: number) => ReciterErrorJson[] | null;
+  sheet: CorrectionSheet;
+  notes: NotesTarget | null;
+  openTajweed: () => void;
+  openMistakes: () => void;
+  closeSheet: () => void;
+  /** Opens the notes of a word (application index); nothing happens when it has no notes. */
+  openNotes: (surah: number, ayah: number, appIndex: number) => void;
+  /** `ErrorDetailDialog.show(word: '', errors, surah, ayah, wordIndex)` from a mistakes row: the word by the engine's 0‑based number. */
+  showNotes: (surah: number, ayah: number, wordInAyah: number) => void;
+  /** The notes of the word the card is about, or `null` when it has none. */
+  notesErrors: ReciterErrorJson[] | null;
+  closeNotes: () => void;
+  /** `TarteelRecitationEngine.canCheckQalqalah` (tarteel_engine.dart:419‑421): the loaded model has a calibration for it. */
+  canCheckQalqalah: boolean;
+  /** `MistakeLogSheet.onRecite` → `RecitationOrchestrator._reciteAgain`. */
+  reciteAgain: (surah: number, ayah: number) => void;
+  /** The word whose sound is playing from the notes card, keyed `"surah:ayah:word"`. */
+  playingWordKey: string | null;
+  playWord: (surah: number, ayah: number, wordInAyah: number) => Promise<void>;
+  /** The same by the application's word index (`handleWordTap` → `playWord`, dialog_service.dart:259‑264). */
+  playWordAt: (surah: number, ayah: number, appIndex: number) => Promise<void>;
+  stopWordAudio: () => void;
+}
+
+/** Last ayah number of a surah according to the engine's word-count table. */
+export function lastAyahOfSurah(surah: number, counts: ReadonlyMap<string, number>): number {
+  let last = 1;
+  for (const key of counts.keys()) {
+    const [s, a] = key.split(':').map(Number);
+    if (s === surah && a > last) last = a;
+  }
+  return last;
+}
+
+/**
+ * Position (0-based) of a word inside the track opened by `start`, i.e. the number of engine
+ * words between the range start and this word. Returns `null` when the word lies before the start.
+ */
+export function trackIndexOfWord(
+  surah: number,
+  ayah: number,
+  appIndex: number,
+  rangeStart: { surah: number; ayah: number; word: number },
+  counts: ReadonlyMap<string, number>,
+): number | null {
+  if (surah !== rangeStart.surah || ayah < rangeStart.ayah) return null;
+  const engineWord = appIndexToEngineWord(surah, ayah, appIndex);
+  if (ayah === rangeStart.ayah) {
+    return engineWord < rangeStart.word ? null : engineWord - rangeStart.word;
+  }
+  const firstAyahCount = counts.get(`${surah}:${rangeStart.ayah}`) ?? rangeStart.word;
+  let index = firstAyahCount - rangeStart.word + 1; // words of the first ayah inside the range
+  for (let a = rangeStart.ayah + 1; a < ayah; a++) {
+    index += counts.get(`${surah}:${a}`) ?? 0;
+  }
+  return index + engineWord - 1;
+}
+
+/** `QuranMetadata.isLastAyahInSurah` with the engine's word table. */
+function isLastAyahInSurah(surah: number, ayah: number, counts: ReadonlyMap<string, number> | null): boolean {
+  return counts !== null && ayah >= lastAyahOfSurah(surah, counts);
+}
 
 /**
  * Plain Arabic only: the interface never names engines, models or SDKs to the user. These labels
@@ -185,6 +269,9 @@ export function resolveSafeAutoPageTarget(params: {
   return null;
 }
 
+/** Quiet for this long in Hifdh mode before the reader is offered the next hidden word. */
+export const PAUSE_PROMPT_MS = 1800;
+
 export function shouldShowPausePrompt(params: {
   hifdhMode: boolean;
   listening: boolean;
@@ -233,69 +320,6 @@ export function findNextHiddenWordKey(params: {
   return null;
 }
 
-export function buildHifdhSummary(params: {
-  verses: ReadonlyArray<{ ayah: number; words?: string[] }>;
-  visitedAyahs: ReadonlyArray<number>;
-  revealedKeys: ReadonlySet<string>;
-  hintedKeys: ReadonlySet<string>;
-  wordFeedbackByKey: Record<string, WordFeedbackItem>;
-  wordCountOfAyah?: (ayah: number) => number | null;
-}): HifdhSessionSummary {
-  const { verses, visitedAyahs, revealedKeys, hintedKeys, wordFeedbackByKey, wordCountOfAyah } = params;
-  const empty: HifdhSessionSummary = { weakSpots: [], accuracyPct: 0, matchedCount: 0, missedCount: 0, hintsCount: 0, tajweedWarningsCount: 0, ayahsRecited: 0, totalEvaluatedWords: 0, reviewItems: [] };
-  const ayahs = Array.from(new Set(visitedAyahs)).sort((a, b) => a - b);
-  if (ayahs.length === 0) return empty;
-
-  const weakSpots: MasterySummary['weakSpots'] = [];
-  const reviewItems: MasterySummary['reviewItems'] = [];
-  let matched = 0;
-  let missed = 0;
-  let warnings = 0;
-  let hints = 0;
-  let total = 0;
-
-  for (const ayah of ayahs) {
-    const count = wordCountOfAyah ? wordCountOfAyah(ayah) : null;
-    if (count === null) continue;
-    const verse = verses.find((v) => v.ayah === ayah);
-    for (let w = 0; w < count; w++) {
-      const key = `${ayah}:${w}`;
-      const fb = wordFeedbackByKey[key];
-      const text = verse?.words?.[w];
-      if (fb) {
-        total += 1;
-        if (fb.status === 'matched') {
-          matched += 1;
-        } else if (fb.status === 'warning') {
-          warnings += 1;
-          weakSpots.push({ wordKey: key, ayah, wordIndex: w, text, reason: 'tajweed', detailAr: fb.notes[0]?.detailAr });
-          reviewItems.push({ wordKey: key, ayah, text, reason: 'tajweed', detailAr: fb.notes[0]?.titleAr ?? 'تنبيه تجويد' });
-        } else {
-          missed += 1;
-          weakSpots.push({ wordKey: key, ayah, wordIndex: w, text, reason: 'missed', detailAr: fb.notes[0]?.detailAr });
-          reviewItems.push({ wordKey: key, ayah, text, reason: 'missed', detailAr: fb.notes[0]?.titleAr ?? 'مراجعة' });
-        }
-      } else if (hintedKeys.has(key) && !revealedKeys.has(key)) {
-        hints += 1;
-        reviewItems.push({ wordKey: key, ayah, text, reason: 'hint', detailAr: 'تلميح' });
-      }
-    }
-  }
-
-  if (total === 0 && hints === 0) return empty;
-  return {
-    weakSpots,
-    accuracyPct: total > 0 ? Math.round((matched / total) * 100) : 0,
-    matchedCount: matched,
-    missedCount: missed,
-    hintsCount: hints,
-    tajweedWarningsCount: warnings,
-    ayahsRecited: ayahs.length,
-    totalEvaluatedWords: total,
-    reviewItems,
-  };
-}
-
 /** SDK failures that arrive under varying codes but with a recognisable message. */
 const ENGINE_ERROR_LABELS_BY_MESSAGE_AR: Array<[RegExp, string]> = [
   [/web key .*is needed|invalid (api )?key|api key/i, ENGINE_ERROR_LABELS_AR.invalid_key],
@@ -326,98 +350,9 @@ export function isWasmGcUnsupported(err: unknown): boolean {
   return err instanceof Error && /WebAssembly GC/i.test(err.message);
 }
 
-export interface RecitationShellApi {
-  status: EngineReadinessPhase;
-  readinessPhase: EngineReadinessPhase;
-  readinessLabelAr: string;
-  listening: boolean;
-  evaluating: boolean;
-  audioEnergyRef: MutableRefObject<number>;
-  activeSource: 'mic' | 'clip' | null;
-  tracking: LiveTrackingSnapshot | null;
-  wordFeedbackState: { byWordKey: Record<string, WordFeedbackItem> };
-  masterySummary: MasterySummary | null;
-  modelDownload: ModelDownloadInfo;
-  modelInfo: ModelRuntimeInfo;
-  diagnosis: TajweedDiagnosis;
-  originCheck: OriginCheckResult | null;
-  selfCheck: SelfCheckReport | null;
-  sampleClips: string[];
-  preset: SitePreset;
-  contextMode: StreamingContextMode;
-  optInUnverified: boolean;
-  includeExperimentalTajweed: boolean;
-  heardText: string;
-  error: string | null;
-  engineVersion: string | null;
-  setPreset: (p: SitePreset) => void;
-  setContextMode: (m: StreamingContextMode) => void;
-  setOptInUnverified: (v: boolean) => void;
-  setIncludeExperimentalTajweed: (v: boolean) => void;
-  /** Opens a take from the manual cursor (or from where the previous take ended). */
-  start: () => Promise<void>;
-  /** Closes the failure message shown to the user (the next failure shows it again). */
-  dismissError: () => void;
-  /** Ends the open take (final flush to the scorer). Never resets the engine's buffer. */
-  stop: () => Promise<void>;
-  retryInit: () => Promise<void>;
-  clearFeedback: () => void;
-  dismissWordFeedback: (wordKey: string) => void;
-  setManualCursor: (ayah: number, wordIndex: number, surah?: number) => void;
-  /** Reciter audio is about to play: end the open take and remember to resume after it stops. */
-  pauseForAudio: () => Promise<void>;
-  /** Reciter audio stopped: resume the take that was paused for it, if any. */
-  resumeAfterAudio: () => Promise<void>;
-  setVerseAudioPlaying: (playing: boolean) => void;
-  warmAyahReferences: () => void;
-  refreshDiagnosis: () => Promise<void>;
-  runSelfCheck: () => Promise<void>;
-  playSampleClip: (s: number, a: number, c: string, v: AyahVerse[]) => Promise<void>;
-  searchByVoice: (request: VoiceSearchRequest, final: boolean) => Promise<VoiceSearchResult | null>;
-  /** Words of an ayah as this application's Mushaf prints them (engine count minus merged tokens). */
-  appWordCountOfAyah: (surah: number, ayah: number) => number | null;
-}
-
-/** Last ayah number of a surah according to the engine's word-count table. */
-export function lastAyahOfSurah(surah: number, counts: ReadonlyMap<string, number>): number {
-  let last = 1;
-  for (const key of counts.keys()) {
-    const [s, a] = key.split(':').map(Number);
-    if (s === surah && a > last) last = a;
-  }
-  return last;
-}
-
-/**
- * Position (0-based) of a word inside the track opened by `start`, i.e. the number of engine
- * words between the range start and this word. Returns `null` when the word lies before the start.
- */
-export function trackIndexOfWord(
-  surah: number,
-  ayah: number,
-  appIndex: number,
-  rangeStart: { surah: number; ayah: number; word: number },
-  counts: ReadonlyMap<string, number>,
-): number | null {
-  if (surah !== rangeStart.surah || ayah < rangeStart.ayah) return null;
-  const engineWord = appIndexToEngineWord(surah, ayah, appIndex);
-  if (ayah === rangeStart.ayah) {
-    return engineWord < rangeStart.word ? null : engineWord - rangeStart.word;
-  }
-  const firstAyahCount = counts.get(`${surah}:${rangeStart.ayah}`) ?? rangeStart.word;
-  let index = firstAyahCount - rangeStart.word + 1; // words of the first ayah inside the range
-  for (let a = rangeStart.ayah + 1; a < ayah; a++) {
-    index += counts.get(`${surah}:${a}`) ?? 0;
-  }
-  return index + engineWord - 1;
-}
 
 export function useRecitationShell(): RecitationShellApi {
   const audioEnergyRef = useRef(0);
-  const [preset, setPreset] = useState<SitePreset>('balanced');
-  const [contextMode, setContextMode] = useState<StreamingContextMode>('accurate');
-  const [optInUnverified, setOptInUnverified] = useState(false);
-  const [includeExperimentalTajweed, setIncludeExperimentalTajweed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [readinessPhase, setReadinessPhase] = useState<EngineReadinessPhase>('booting');
   const [modelDownload, setModelDownload] = useState<ModelDownloadInfo>({ state: 'checking', percent: 0, bytesDone: 0, bytesTotal: 0, storedBytes: 0 });
@@ -426,7 +361,40 @@ export function useRecitationShell(): RecitationShellApi {
   const [listening, setListening] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
   const [tracking, setTracking] = useState<LiveTrackingSnapshot | null>(null);
-  const [wordFeedbackState, setWordFeedbackState] = useState<{ byWordKey: Record<string, WordFeedbackItem> }>({ byWordKey: {} });
+
+  // ── The correction system (Natlu: AppState fields, HighlightStore, MistakeLog, Teacher) ──
+  const settingsRef = useRef<RecitationSettings | null>(null);
+  if (settingsRef.current === null) settingsRef.current = new RecitationSettings();
+  const settings = settingsRef.current;
+  const storeRef = useRef<HighlightStore | null>(null);
+  if (storeRef.current === null) storeRef.current = new HighlightStore();
+  const store = storeRef.current;
+  const logRef = useRef<MistakeLog | null>(null);
+  if (logRef.current === null) logRef.current = new MistakeLog(() => settings.isTajweedMode);
+  const log = logRef.current;
+  const [revision, setRevision] = useState(0);
+  const bump = useCallback(() => setRevision((r) => r + 1), []);
+  const [sheet, setSheetState] = useState<CorrectionSheet>('none');
+  const sheetOpenRef = useRef(false);
+  const setSheet = useCallback((next: CorrectionSheet) => {
+    sheetOpenRef.current = next !== 'none';
+    setSheetState(next);
+  }, []);
+  const [notes, setNotes] = useState<NotesTarget | null>(null);
+  /** `_calibratedQalqalahTau` of `TarteelRecitationEngine`: `undefined` until the model is loaded. */
+  const calibratedTauRef = useRef<number | null | undefined>(undefined);
+  const [canQalqalah, setCanQalqalah] = useState(true);
+  /** The user's checks as the engine must receive them (`_resolveTajweedConfig`). */
+  const engineConfig = useCallback(
+    (of: RecitationSettings): TrackerConfigJson => {
+      const base = of.trackerConfig;
+      const tajweed = base.tajweed;
+      if (tajweed === undefined || calibratedTauRef.current === undefined) return base;
+      return { ...base, tajweed: resolveTajweedConfig(tajweed, calibratedTauRef.current) };
+    },
+    [],
+  );
+  const [playingWordKey, setPlayingWordKey] = useState<string | null>(null);
 
   /** Where the next take starts: the user's manual cursor, moved forward as takes end. */
   const cursorRef = useRef<{ surah: number; ayah: number; wordIndex: number }>({ surah: 1, ayah: 1, wordIndex: 0 });
@@ -434,43 +402,274 @@ export function useRecitationShell(): RecitationShellApi {
   const rangeStartRef = useRef<{ surah: number; ayah: number; word: number } | null>(null);
   const targetSurahRef = useRef<number>(1);
   const listeningRef = useRef(false);
+  const finishingRef = useRef(false);
   const takeSeqRef = useRef(0);
   const resumeAfterAudioRef = useRef(false);
-
-  const configForSettings = useCallback((): TrackerConfigJson => ({
-    recitationSpeed: contextMode === 'fast' ? 'fast' : 'normal',
-    matchingStrictness: preset === 'strict' ? 'strict' : 'general',
-    tajweed: {
-      checkMadd: includeExperimentalTajweed,
-      checkQalqalah: includeExperimentalTajweed,
-      checkShaddah: includeExperimentalTajweed,
-      checkGhunnah: includeExperimentalTajweed,
-      checkLetterSwap: optInUnverified,
-      checkTashkeel: optInUnverified,
-    },
-  }), [contextMode, includeExperimentalTajweed, optInUnverified, preset]);
-  const configRef = useRef(configForSettings);
-  configRef.current = configForSettings;
+  /** Reciter audio is playing (`_isVerseAudioBusy`): the teacher does not follow meanwhile. */
+  const verseAudioBusyRef = useRef(false);
+  /** The word whose sound plays from the notes card (`isAudioActive` for a single word). */
+  const wordAudioBusyRef = useRef(false);
+  /** `HighlightingController`: the recitation coordinate (target surah, active ayah) and its lead word. */
+  const activeRef = useRef<{ surah: number; ayah: number }>({ surah: 1, ayah: 1 });
+  const leadRef = useRef<number | null>(0);
 
   useEffect(() => {
-    if (!isEngineBooted()) return;
-    updateEngineConfig(configForSettings()).catch((err) => {
-      console.warn('[quran_tarteel] updateConfig failed', err);
-    });
-  }, [configForSettings]);
+    settings.addListener(bump);
+    log.addListener(bump);
+    return () => {
+      settings.removeListener(bump);
+      log.removeListener(bump);
+    };
+  }, [settings, log, bump]);
+
+  const appIndexOf = useCallback((surah: number, ayah: number, engineWord0: number): number => {
+    return engineWordToAppIndex(surah, ayah, engineWord0 + 1, engineWordCount(surah, ayah) ?? undefined) ?? engineWord0;
+  }, []);
+
+  const verdictOf = useCallback(
+    (surah: number, ayah: number, appIndex: number): WordEvaluationVerdict | null => {
+      return store.wordVerdict(surah, ayah, appIndexToEngineWord(surah, ayah, appIndex) - 1);
+    },
+    [store],
+  );
+
+  const errorsOf = useCallback(
+    (surah: number, ayah: number, appIndex: number): ReciterErrorJson[] | null => {
+      return store.errorsFor(surah, ayah, appIndexToEngineWord(surah, ayah, appIndex) - 1);
+    },
+    [store],
+  );
+
+  // ── Engine events → page (`HighlightingController.applyWordPlacement` / `applyAutoReanchored`) ──
+
+  const applyWordPlacement = useCallback((surah: number, ayah: number, wordInAyah: number) => {
+    if (surah <= 0 || ayah <= 0 || wordInAyah < 0) return;
+    if (wordAudioBusyRef.current) return;
+    const counts = getEngineWordCounts();
+    const wordCount = engineWordCount(surah, ayah) ?? 0;
+    const ayahDone = wordCount > 0 && wordInAyah >= wordCount - 1;
+    const nextAyah = ayahDone && !isLastAyahInSurah(surah, ayah, counts) ? ayah + 1 : null;
+    const coordinateAyah = nextAyah ?? ayah;
+    const coordinateWord = nextAyah !== null ? 0 : wordInAyah;
+    leadRef.current = nextAyah !== null ? 0 : ayahDone ? null : wordInAyah + 1;
+    activeRef.current = { surah, ayah: coordinateAyah };
+    const appIndex = appIndexOf(surah, coordinateAyah, coordinateWord);
+    cursorRef.current = { surah, ayah: coordinateAyah, wordIndex: appIndex };
+    const wordKey = `${coordinateAyah}:${appIndex}`;
+    setTracking((prev) => ({
+      activeAyah: coordinateAyah,
+      activeWordIndex: appIndex,
+      activeWordKey: wordKey,
+      committedWords: prev?.committedWords ?? {},
+      placedWords: { ...(prev?.placedWords ?? {}), [wordKey]: true },
+      visitedAyahs: Array.from(new Set([...(prev?.visitedAyahs ?? []), ayah])),
+      estimatedTransitionMs: 115,
+      lastActivityAtMs: Date.now(),
+      subwordProgress: 1,
+    }));
+  }, [appIndexOf]);
+
+  const applyAutoReanchored = useCallback((surah: number, ayah: number, wordInAyah: number) => {
+    if (surah <= 0 || ayah <= 0 || wordAudioBusyRef.current) return;
+    leadRef.current = wordInAyah >= 0 ? wordInAyah : 0;
+    activeRef.current = { surah, ayah };
+    const appIndex = appIndexOf(surah, ayah, Math.max(0, wordInAyah));
+    cursorRef.current = { surah, ayah, wordIndex: appIndex };
+    setTracking((prev) =>
+      prev
+        ? {
+            ...prev,
+            activeAyah: ayah,
+            activeWordIndex: appIndex,
+            activeWordKey: `${ayah}:${appIndex}`,
+            placedWords: { ...(prev.placedWords ?? {}), [`${ayah}:${appIndex}`]: true },
+            lastActivityAtMs: Date.now(),
+          }
+        : prev,
+    );
+  }, [appIndexOf]);
+
+  /** `RecitationOrchestrator._show` (recitation_orchestrator.dart:470‑485) for a recitation alone. */
+  const show = useCallback(
+    (e: WordJudged) => {
+      store.setWordVerdict(e.surah, e.ayah, e.wordInAyah, e.verdict, e.tajweedErrors);
+      log.add(e);
+      const appIndex = appIndexOf(e.surah, e.ayah, e.wordInAyah);
+      setTracking((prev) =>
+        prev
+          ? { ...prev, committedWords: { ...prev.committedWords, [`${e.ayah}:${appIndex}`]: e.verdict }, lastActivityAtMs: Date.now() }
+          : prev,
+      );
+      bump();
+    },
+    [store, log, appIndexOf, bump],
+  );
+
+  // ── The teacher (`TeacherLink`, teacher_link.dart) ──
+
+  const teacherVoiceRef = useRef<WebTeacherVoice | null>(null);
+  if (teacherVoiceRef.current === null) teacherVoiceRef.current = new WebTeacherVoice();
+  const teacherRef = useRef<Teacher | null>(null);
+  const savedFromRef = useRef<string | null>(null);
+
+  /** `TeacherLink._isFollowing` (recitation_orchestrator.dart:681‑684). */
+  const isFollowing = useCallback(
+    () => listeningRef.current && !verseAudioBusyRef.current && !wordAudioBusyRef.current && !sheetOpenRef.current,
+    [],
+  );
+
+  /** `TeacherLink._saveAhead` (teacher_link.dart:91‑100): ayahs saved ahead of the reciter. */
+  const saveAhead = useCallback((surah: number, ayah: number) => {
+    const key = `${surah}:${ayah}`;
+    if (savedFromRef.current === key) return;
+    savedFromRef.current = key;
+    void ensureSurahTiming(surah);
+    const counts = getEngineWordCounts();
+    const last = counts ? lastAyahOfSurah(surah, counts) : ayah;
+    for (let a = ayah; a <= ayah + 2 && a <= last; a++) void ensureAyahAudio(surah, a);
+  }, []);
+
+  /** `_listenFrom` (recitation_orchestrator.dart:579‑586): follows the reciter from this word on, in the running take. */
+  const listenFrom = useCallback((surah: number, ayah: number, wordInAyah: number) => {
+    leadRef.current = wordInAyah;
+    activeRef.current = { surah, ayah };
+    const appIndex = appIndexOf(surah, ayah, wordInAyah);
+    cursorRef.current = { surah, ayah, wordIndex: appIndex };
+    setTracking((prev) =>
+      prev ? { ...prev, activeAyah: ayah, activeWordIndex: appIndex, activeWordKey: `${ayah}:${appIndex}` } : prev,
+    );
+    void (async () => {
+      try {
+        // `TarteelRecitationEngine.setTarget` (tarteel_engine.dart:510‑526): the word, clamped to the ayah.
+        const lastWord = engineWordCount(surah, ayah) ?? 1;
+        await setTargetWord({ surah, ayah, word: Math.min(Math.max(1, wordInAyah + 1), lastWord) });
+        await resetScorerBuffer();
+      } catch (err) {
+        console.warn('[correction] listenFrom failed', err);
+      }
+    })();
+  }, [appIndexOf]);
+
+  const nextWord = useCallback((): TeacherWord | null => {
+    if (!isFollowing()) return null;
+    const { surah, ayah } = activeRef.current;
+    // `getLeadWordIndex` (highlighting_controller.dart:572‑587)
+    let word: number | null = leadRef.current;
+    if (word === null) {
+      const total = engineWordCount(surah, ayah) ?? 0;
+      for (let i = 0; i < total; i++) {
+        if (!store.isRead(surah, ayah, i)) {
+          word = i;
+          break;
+        }
+      }
+    }
+    // What is said before a surah is not part of it, and no mistake.
+    if (word === null || (ayah === 1 && word === 0)) return null;
+    return { surah, ayah, word };
+  }, [isFollowing, store]);
+
+  if (teacherRef.current === null) {
+    const host: TeacherHost = {
+      nextWord,
+      async soundOf(word, count) {
+        const isReady = await ensureAyahAudio(word.surah, word.ayah);
+        return isReady ? cutWord(word.surah, word.ayah, word.word, count) : null;
+      },
+      listenFrom(word, { after = false } = {}) {
+        let { surah, ayah } = word;
+        let wordInAyah = word.word;
+        if (after && ++wordInAyah >= (engineWordCount(surah, ayah) ?? 0)) {
+          if (isLastAyahInSurah(surah, ayah, getEngineWordCounts())) return;
+          ayah += 1;
+          wordInAyah = 0;
+        }
+        listenFrom(surah, ayah, wordInAyah);
+      },
+      mark(word) {
+        if (store.wordVerdict(word.surah, word.ayah, word.word) === 'skipped') return;
+        show({
+          surah: word.surah,
+          ayah: word.ayah,
+          wordInAyah: word.word,
+          verdict: 'skipped',
+          skipReason: 'mismatch',
+          tajweedErrors: null,
+          isUpdate: false,
+        });
+      },
+    };
+    teacherRef.current = new Teacher(host, teacherVoiceRef.current);
+  }
+  const teacher = teacherRef.current;
+
+  /** `TeacherLink.begin` (teacher_link.dart:51‑56). */
+  const teacherBegin = useCallback(() => {
+    if (!settings.isTeacherOn) return;
+    const { surah, ayah } = activeRef.current;
+    saveAhead(surah, ayah);
+    teacher.begin();
+  }, [settings, saveAhead, teacher]);
+
+  /** `TeacherLink.onJudged` (teacher_link.dart:72‑82). */
+  const teacherJudged = useCallback(
+    (e: WordJudged) => {
+      if (!teacher.listening) return;
+      saveAhead(e.surah, e.ayah);
+      const total = engineWordCount(e.surah, e.ayah) ?? 0;
+      teacher.judged(
+        { surah: e.surah, ayah: e.ayah, word: e.wordInAyah },
+        { isWrong: e.verdict !== 'correct', isLast: isLastAyahInSurah(e.surah, e.ayah, getEngineWordCounts()) && e.wordInAyah >= total - 1 },
+      );
+    },
+    [teacher, saveAhead],
+  );
+
+  // ── Engine settings follow the user's choices (orchestrator `_onAppModeChanged`, `_onTeacherChanged`, …) ──
+  useEffect(() => {
+    const warn = (err: unknown) => console.warn('[correction] engine config failed', err);
+    const syncConfig = () => {
+      if (isEngineBooted()) updateEngineConfig(engineConfig(settings)).catch(warn);
+    };
+    const onMode = () => {
+      if (!isEngineBooted()) return;
+      void (async () => {
+        await setEngineTajweedMode(settings.isTajweedMode);
+        await updateEngineConfig(engineConfig(settings));
+      })().catch(warn);
+    };
+    const onTeacher = () => {
+      syncConfig();
+      if (!settings.isTeacherOn) teacher.stop();
+      else if (listeningRef.current) teacherBegin();
+    };
+    settings.tajweedConfigNotifier.addListener(syncConfig);
+    settings.matchingStrictnessNotifier.addListener(syncConfig);
+    settings.modeNotifier.addListener(onMode);
+    settings.teacherNotifier.addListener(onTeacher);
+    return () => {
+      settings.tajweedConfigNotifier.removeListener(syncConfig);
+      settings.matchingStrictnessNotifier.removeListener(syncConfig);
+      settings.modeNotifier.removeListener(onMode);
+      settings.teacherNotifier.removeListener(onTeacher);
+    };
+  }, [settings, teacher, teacherBegin]);
 
   /** Ends the open take (final flush to the scorer) and moves the cursor to the last live word. */
   const finalizeTake = useCallback(async () => {
+    finishingRef.current = true;
     listeningRef.current = false;
+    teacher.stop();
     setEvaluating(true);
     try {
       await stopListening();
     } catch (err) {
       console.warn('[quran_tarteel] stopListen failed', err);
     }
+    finishingRef.current = false;
     setListening(false);
     setEvaluating(false);
-  }, []);
+  }, [teacher]);
 
   useEffect(() => {
     const handleMessage = (m: EngineMessage) => {
@@ -481,56 +680,33 @@ export function useRecitationShell(): RecitationShellApi {
             // The key is `scorer.keyOf(wordIndex, trackId)` as delivered by the engine; `null` = ignore.
             const key = e.key;
             if (!key || key.surah !== targetSurahRef.current) return;
-            const appIndex = engineWordToAppIndex(key.surah, key.ayah, key.word, engineWordCount(key.surah, key.ayah) ?? undefined);
-            if (appIndex === null) return;
-            const wordKey = `${key.ayah}:${appIndex}`;
-            const now = Date.now();
+            // `_onRecitationEvent` (recitation_orchestrator.dart:415‑447)
+            if (!listeningRef.current && !finishingRef.current) return;
+            // Said before the teacher interrupted, and he goes back. A word played from the notes is
+            // the speaker's voice too: the microphone would hear it as the reciter's.
+            if (teacher.talking || wordAudioBusyRef.current) return;
+            const isHeard = listeningRef.current && !verseAudioBusyRef.current;
             if (e.kind === 'WordPlacementEvent') {
-              cursorRef.current = { surah: key.surah, ayah: key.ayah, wordIndex: appIndex };
-              setTracking((prev) => ({
-                activeAyah: key.ayah,
-                activeWordIndex: appIndex,
-                activeWordKey: wordKey,
-                committedWords: prev?.committedWords ?? {},
-                placedWords: { ...(prev?.placedWords ?? {}), [wordKey]: true },
-                visitedAyahs: Array.from(new Set([...(prev?.visitedAyahs ?? []), key.ayah])),
-                estimatedTransitionMs: 115,
-                lastActivityAtMs: now,
-                subwordProgress: 1,
-              }));
+              applyWordPlacement(key.surah, key.ayah, key.word - 1);
             } else if (e.kind === 'WordVerdictEvent') {
-              const item = feedbackItemForVerdict(e.verdict, e.skipReason, e.tajweedErrors);
-              setWordFeedbackState((prev) => ({ byWordKey: { ...prev.byWordKey, [wordKey]: item } }));
-              setTracking((prev) =>
-                prev
-                  ? { ...prev, committedWords: { ...prev.committedWords, [wordKey]: item.status }, lastActivityAtMs: now }
-                  : prev,
-              );
+              const judged: WordJudged = {
+                surah: key.surah,
+                ayah: key.ayah,
+                wordInAyah: key.word - 1,
+                verdict: e.verdict,
+                tajweedErrors: e.tajweedErrors,
+                skipReason: e.skipReason,
+                // tarteel_engine.dart:122
+                isUpdate: e.revision > 1,
+              };
+              show(judged);
+              if (isHeard) teacherJudged(judged);
             } else {
-              // AutoReanchorEvent: the engine jumped forward; reset the coloring from the jump point on.
-              const [jumpAyah, jumpWord] = [key.ayah, appIndex];
-              setWordFeedbackState((prev) => {
-                const next: Record<string, WordFeedbackItem> = {};
-                for (const [wk, item] of Object.entries(prev.byWordKey)) {
-                  const [kAyah, kWord] = wordKeySortValue(wk);
-                  if (kAyah > jumpAyah || (kAyah === jumpAyah && kWord >= jumpWord)) continue;
-                  next[wk] = item;
-                }
-                return { byWordKey: next };
-              });
-              cursorRef.current = { surah: key.surah, ayah: key.ayah, wordIndex: appIndex };
-              setTracking((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      activeAyah: key.ayah,
-                      activeWordIndex: appIndex,
-                      activeWordKey: wordKey,
-                      placedWords: { ...(prev.placedWords ?? {}), [wordKey]: true },
-                      lastActivityAtMs: now,
-                    }
-                  : prev,
-              );
+              const to = { surah: key.surah, ayah: key.ayah, word: key.word - 1 };
+              // Before the cursor follows the reciter to their new place.
+              const from = nextWord();
+              if (isHeard) teacher.jumped(from, to);
+              if (!teacher.talking) applyAutoReanchored(key.surah, key.ayah, key.word - 1);
             }
           } else if (e.kind === 'AyahCompletedEvent') {
             if (e.surah !== targetSurahRef.current) return;
@@ -544,10 +720,19 @@ export function useRecitationShell(): RecitationShellApi {
           }
           break;
         }
-        case 'sessionEvent':
+        case 'sessionEvent': {
+          const event = m.event;
           // `TajweedEnded`: the SDK closed the take (silence, interruption, limit…) — listen for it.
-          if (m.event.kind === 'TajweedEnded' && listeningRef.current) void finalizeTake();
+          if (event.kind === 'TajweedEnded') {
+            if (listeningRef.current) void finalizeTake();
+            break;
+          }
+          // The shipped bridge forwards no transcript stream (see the maintainer directive), so the
+          // teacher's `heard` gets the SDK's own speech boundaries: a start is sound, an end is silence.
+          if (event.kind === 'TajweedSpeechStarted' && listeningRef.current) teacher.heard(0, { isVoice: true, isFinal: false });
+          if (event.kind === 'TajweedSpeechEnded' && listeningRef.current) teacher.heard(0, { isVoice: false, isFinal: true });
           break;
+        }
         case 'modelProgress':
           setModelDownload({
             state: 'downloading',
@@ -570,7 +755,7 @@ export function useRecitationShell(): RecitationShellApi {
       }
     };
     return subscribeEngineMessages(handleMessage);
-  }, [finalizeTake]);
+  }, [finalizeTake, applyWordPlacement, applyAutoReanchored, show, teacherJudged, nextWord, teacher]);
 
   /** Boots the Wasm engine (warm singleton), then prepares the QuranLab SDK and model. */
   const warmStart = useCallback(async () => {
@@ -588,7 +773,9 @@ export function useRecitationShell(): RecitationShellApi {
     try {
       const engine = await getEngine();
       setEngineVersion(`quran_tarteel ${engine.version}`);
-      await updateEngineConfig(configRef.current());
+      // `prepareTracker` (tarteel_engine.dart:471‑477): the checks first, then the mode.
+      await updateEngineConfig(engineConfig(settings));
+      await setEngineTajweedMode(settings.isTajweedMode);
     } catch (err) {
       setReadinessPhase(isWasmGcUnsupported(err) ? 'unsupported' : 'error');
       setModelInfo({ status: 'error', messageAr: describeEngineError(err) });
@@ -606,6 +793,10 @@ export function useRecitationShell(): RecitationShellApi {
     setModelDownload((prev) => ({ ...prev, state: prev.state === 'ready' ? 'ready' : 'needs_download' }));
     try {
       const info: ModelInfo = await prepareSdk();
+      calibratedTauRef.current = info.qalqalahTau ?? null;
+      setCanQalqalah(canCheckQalqalah(true, info.qalqalahTau ?? null));
+      // The first config was sent before anything was known about the model.
+      await updateEngineConfig(engineConfig(settings));
       setEngineVersion(`quran_tarteel ${info.version} · ${info.build}`);
       setModelDownload({ state: 'ready', percent: 100, bytesDone: info.tokenCount, bytesTotal: info.tokenCount, storedBytes: info.tokenCount });
       setModelInfo({ status: 'ready', messageAr: `النموذج ${info.version} (${info.build}) جاهز` });
@@ -616,17 +807,49 @@ export function useRecitationShell(): RecitationShellApi {
       setError(describeEngineError(err));
       setModelDownload((prev) => ({ ...prev, state: 'error', error: describeEngineError(err) }));
     }
-  }, []);
+  }, [settings]);
 
   useEffect(() => {
     void warmStart();
   }, [warmStart]);
 
+  /** `HighlightingController.startRecordingAt` (highlighting_controller.dart:254‑264): colours from this ayah on are cleared, the cursor is its word 0. */
+  const startRecordingAt = useCallback(
+    (surah: number, ayah: number) => {
+      if (store.clearFrom(surah, ayah)) bump();
+      leadRef.current = 0;
+      activeRef.current = { surah, ayah };
+      cursorRef.current = { surah, ayah, wordIndex: 0 };
+    },
+    [store, bump],
+  );
+
+  /** `_startTargetTracking` (recitation_orchestrator.dart:545‑569) inside a running take. */
+  const startTargetTracking = useCallback(
+    (surah: number, ayah: number) => {
+      teacher.restart();
+      startRecordingAt(surah, ayah);
+      void (async () => {
+        try {
+          await setTargetWord({ surah, ayah, word: 1 });
+          await resetScorerBuffer();
+        } catch (err) {
+          console.warn('[correction] target failed', err);
+        }
+      })();
+    },
+    [teacher, startRecordingAt],
+  );
+
   const start = useCallback(async () => {
     const seq = ++takeSeqRef.current;
     setError(null);
-    setWordFeedbackState({ byWordKey: {} });
     setTracking(null);
+    teacher.restart();
+    // The microphone must not hear a word played from the notes (`_reciteAgain` → the take).
+    wordAudioBusyRef.current = false;
+    setPlayingWordKey(null);
+    void wordPlayerRef.current?.stop();
     const cursor = cursorRef.current;
     const surah = cursor.surah;
     targetSurahRef.current = surah;
@@ -640,6 +863,10 @@ export function useRecitationShell(): RecitationShellApi {
     const endKey: QuranWordKey = { surah, ayah: lastAyah, word: counts.get(`${surah}:${lastAyah}`) ?? 1 };
     try {
       if ((await engineStatus()).listening) await stopListening();
+      // Every take prepares the tracker as Natlu does (`prepareTracker`, tarteel_engine.dart:471‑477):
+      // the reader's checks as the engine must take them, then tajweed on or off, then the place.
+      await updateEngineConfig(engineConfig(settings));
+      await setEngineTajweedMode(settings.isTajweedMode);
       await setTargetRange(startKey, endKey);
       rangeStartRef.current = startKey;
       // The target range was just set, so the take opens on its first word (no `from`: it would
@@ -653,6 +880,9 @@ export function useRecitationShell(): RecitationShellApi {
       listeningRef.current = status.listening;
       setListening(status.listening);
       if (!status.listening) return;
+      startRecordingAt(surah, cursor.ayah);
+      // The next take starts a new log (recitation_orchestrator.dart:1063).
+      log.clear();
       setTracking({
         activeAyah: cursor.ayah,
         activeWordIndex: cursor.wordIndex,
@@ -664,6 +894,7 @@ export function useRecitationShell(): RecitationShellApi {
         lastActivityAtMs: Date.now(),
         subwordProgress: 0,
       });
+      teacherBegin();
     } catch (err) {
       if (seq === takeSeqRef.current) {
         listeningRef.current = false;
@@ -672,7 +903,7 @@ export function useRecitationShell(): RecitationShellApi {
         setError(describeEngineError(err));
       }
     }
-  }, []);
+  }, [teacher, startRecordingAt, log, teacherBegin]);
 
   const stop = useCallback(async () => {
     takeSeqRef.current += 1; // invalidates any in-flight start
@@ -683,37 +914,7 @@ export function useRecitationShell(): RecitationShellApi {
     await finalizeTake();
   }, [finalizeTake]);
 
-  const clearFeedback = useCallback(() => {
-    resumeAfterAudioRef.current = false;
-    setWordFeedbackState({ byWordKey: {} });
-    setTracking(null);
-    setError(null);
-  }, []);
-
-  const dismissWordFeedback = useCallback((wordKey: string) => {
-    setWordFeedbackState((prev) => {
-      if (!(wordKey in prev.byWordKey)) return prev;
-      const next = { ...prev.byWordKey };
-      delete next[wordKey];
-      return { byWordKey: next };
-    });
-  }, []);
-
-  const jumpToWord = useCallback(async (surah: number, ayah: number, appIndex: number) => {
-    const counts = getEngineWordCounts();
-    const startKey = rangeStartRef.current;
-    if (!counts || !startKey) return;
-    const trackIndex = trackIndexOfWord(surah, ayah, appIndex, startKey, counts);
-    if (trackIndex === null) return;
-    try {
-      const engine = await getEngine();
-      await engine.jumpToWord(trackIndex);
-      cursorRef.current = { surah, ayah, wordIndex: appIndex };
-    } catch (err) {
-      console.warn('[quran_tarteel] jumpToWord failed', err);
-    }
-  }, []);
-
+  /** A word was tapped (dialog_service.dart:212‑250): notes for a yellow word, otherwise follow from it. */
   const setManualCursor = useCallback(
     (ayah: number, wordIndex: number, surah?: number) => {
       const nextSurah = surah ?? cursorRef.current.surah;
@@ -722,72 +923,133 @@ export function useRecitationShell(): RecitationShellApi {
       cursorRef.current = { surah: nextSurah, ayah: nextAyah, wordIndex: nextIndex };
       if (!listeningRef.current) return;
       if (nextSurah === targetSurahRef.current) {
-        void jumpToWord(nextSurah, nextAyah, nextIndex);
+        teacher.restart();
+        listenFrom(nextSurah, nextAyah, appIndexToEngineWord(nextSurah, nextAyah, nextIndex) - 1);
       } else {
         // Navigating to another surah ends the open take cleanly (the track belongs to one surah).
         void finalizeTake();
       }
     },
-    [finalizeTake, jumpToWord],
+    [teacher, listenFrom, finalizeTake],
   );
 
   const pauseForAudio = useCallback(async () => {
     if (!listeningRef.current) return;
     resumeAfterAudioRef.current = true;
+    verseAudioBusyRef.current = true;
+    teacher.hush();
     await finalizeTake();
-  }, [finalizeTake]);
+  }, [finalizeTake, teacher]);
 
   const resumeAfterAudio = useCallback(async () => {
+    verseAudioBusyRef.current = false;
     if (!resumeAfterAudioRef.current) return;
     resumeAfterAudioRef.current = false;
     await start();
   }, [start]);
 
-  const setVerseAudioPlaying = useCallback(
-    (playing: boolean) => {
-      void (playing ? pauseForAudio() : resumeAfterAudio());
+  /** `MistakeLogSheet.onRecite` → `RecitationOrchestrator._reciteAgain` (recitation_orchestrator.dart:1086‑1097). */
+  const reciteAgain = useCallback(
+    (surah: number, ayah: number) => {
+      setSheet('none');
+      wordAudioBusyRef.current = false;
+      setPlayingWordKey(null);
+      void wordPlayerRef.current?.stop();
+      if (listeningRef.current) {
+        startTargetTracking(surah, ayah);
+        return;
+      }
+      cursorRef.current = { surah, ayah, wordIndex: 0 };
+      void start();
     },
-    [pauseForAudio, resumeAfterAudio],
+    [setSheet, startTargetTracking, start],
   );
 
-  const noop = useCallback((..._args: unknown[]) => {}, []);
-  const asyncNoop = useCallback(async (..._args: unknown[]) => {}, []);
+  const wordPlayerRef = useRef<WebTeacherVoice | null>(null);
+  if (wordPlayerRef.current === null) wordPlayerRef.current = new WebTeacherVoice();
 
-  const masterySummary = useMemo<MasterySummary | null>(() => {
-    const entries = Object.entries(wordFeedbackState.byWordKey).sort(([a], [b]) => {
-      const [ayA, wA] = wordKeySortValue(a);
-      const [ayB, wB] = wordKeySortValue(b);
-      return ayA - ayB || wA - wB;
-    });
-    if (entries.length === 0) return null;
-    let matched = 0;
-    let missed = 0;
-    let warnings = 0;
-    const weakSpots: MasterySummary['weakSpots'] = [];
-    for (const [wordKey, item] of entries) {
-      const [ayah, wordIndex] = wordKeySortValue(wordKey);
-      if (item.status === 'matched') {
-        matched += 1;
-      } else {
-        const reason = item.status === 'warning' ? 'tajweed' : 'missed';
-        if (item.status === 'warning') warnings += 1;
-        else missed += 1;
-        weakSpots.push({ wordKey, ayah, wordIndex, reason, detailAr: item.notes[0]?.detailAr });
+  const stopWordAudio = useCallback(async () => {
+    wordAudioBusyRef.current = false;
+    await wordPlayerRef.current?.stop();
+  }, []);
+
+  const playWord = useCallback(
+    async (surah: number, ayah: number, wordInAyah: number) => {
+      const key = `${surah}:${ayah}:${wordInAyah}`;
+      if (playingWordKey === key) {
+        setPlayingWordKey(null);
+        await stopWordAudio();
+        return;
       }
-    }
-    const total = entries.length;
-    return {
-      weakSpots,
-      accuracyPct: Math.round((matched / total) * 100),
-      matchedCount: matched,
-      missedCount: missed,
-      hintsCount: 0,
-      tajweedWarningsCount: warnings,
-      ayahsRecited: tracking?.visitedAyahs.length ?? new Set(entries.map(([k]) => wordKeySortValue(k)[0])).size,
-      totalEvaluatedWords: total,
-      reviewItems: weakSpots.map((w) => ({ wordKey: w.wordKey, ayah: w.ayah, reason: w.reason ?? 'review', detailAr: w.detailAr })),
-    };
-  }, [tracking?.visitedAyahs, wordFeedbackState]);
+      const sound = await cutWord(surah, ayah, wordInAyah, 1);
+      if (sound === null) return;
+      setPlayingWordKey(key);
+      wordAudioBusyRef.current = true;
+      await wordPlayerRef.current?.play(sound);
+      // As long as the teacher's echo: the room and the microphone still hold the speaker's voice.
+      await new Promise((resolve) => window.setTimeout(resolve, ECHO_MS));
+      wordAudioBusyRef.current = false;
+      setPlayingWordKey(null);
+    },
+    [playingWordKey, stopWordAudio],
+  );
+
+  const playWordAt = useCallback(
+    (surah: number, ayah: number, appIndex: number): Promise<void> => playWord(surah, ayah, appIndexToEngineWord(surah, ayah, appIndex) - 1),
+    [playWord],
+  );
+
+  const openNotes = useCallback(
+    (surah: number, ayah: number, appIndex: number) => {
+      if (errorsOf(surah, ayah, appIndex)?.length) setNotes({ surah, ayah, wordInAyah: appIndexToEngineWord(surah, ayah, appIndex) - 1 });
+    },
+    [errorsOf],
+  );
+
+  const closeNotes = useCallback(() => {
+    setNotes(null);
+    void stopWordAudio();
+  }, [stopWordAudio]);
+
+  /** The notes of a mistakes row: the word is known by the engine, so no look-up on the page is needed. */
+  const showNotes = useCallback(
+    (surah: number, ayah: number, wordInAyah: number) => {
+      if ((store.errorsFor(surah, ayah, wordInAyah)?.length ?? 0) > 0) setNotes({ surah, ayah, wordInAyah });
+    },
+    [store],
+  );
+  const notesErrors = useMemo(
+    () => (notes === null ? null : store.errorsFor(notes.surah, notes.ayah, notes.wordInAyah)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `revision` is what makes the notes follow the log
+    [notes, store, revision],
+  );
+
+  const correction = useMemo<CorrectionApi>(
+    () => ({
+      settings,
+      log,
+      store,
+      revision,
+      verdictOf,
+      errorsOf,
+      sheet,
+      notes,
+      openTajweed: () => setSheet('tajweed'),
+      openMistakes: () => setSheet('mistakes'),
+      closeSheet: () => setSheet('none'),
+      openNotes,
+      showNotes,
+      notesErrors,
+      closeNotes,
+      canCheckQalqalah: canQalqalah,
+      reciteAgain,
+      playingWordKey,
+      playWord,
+      playWordAt,
+      stopWordAudio,
+    }),
+    [settings, log, store, revision, verdictOf, errorsOf, sheet, notes, setSheet, openNotes, showNotes, notesErrors, closeNotes, canQalqalah, reciteAgain, playingWordKey, playWord, playWordAt, stopWordAudio],
+  );
 
   return {
     status: readinessPhase,
@@ -798,43 +1060,22 @@ export function useRecitationShell(): RecitationShellApi {
     audioEnergyRef,
     activeSource: listening ? 'mic' : null,
     tracking,
-    wordFeedbackState,
-    masterySummary,
     modelDownload,
     modelInfo,
-    diagnosis: { status: readinessPhase, messageAr: modelInfo.messageAr },
-    originCheck: null,
-    selfCheck: null,
-    sampleClips: [],
-    preset,
-    contextMode,
-    optInUnverified,
-    includeExperimentalTajweed,
-    heardText: '',
     error,
     engineVersion,
-    setPreset,
-    setContextMode,
-    setOptInUnverified,
-    setIncludeExperimentalTajweed,
     start,
     stop,
     retryInit: warmStart,
     dismissError: () => setError(null),
-    clearFeedback,
-    dismissWordFeedback,
     setManualCursor,
     pauseForAudio,
     resumeAfterAudio,
-    setVerseAudioPlaying,
-    warmAyahReferences: noop,
-    refreshDiagnosis: asyncNoop,
-    runSelfCheck: asyncNoop,
-    playSampleClip: asyncNoop,
     searchByVoice: (request, final) => searchByVoice(request, final),
     appWordCountOfAyah: (surah, ayah) => {
       const engineCount = engineWordCount(surah, ayah);
       return engineCount === null ? null : appWordCount(surah, ayah, engineCount);
     },
+    correction,
   };
 }
